@@ -1,0 +1,42 @@
+{
+  "dataset": "Berry-Levinsohn-Pakes (1995) US Automobile Demand Data",
+  "license_and_provenance": "Canonical public econometrics benchmark dataset distributed with pyblp (Conlon & Gortmaker, 2020) from Berry, Levinsohn, and Pakes (1995, Econometrica).",
+  "citations": [
+    "Berry, Steven, James Levinsohn, and Ariel Pakes (1995). 'Automobile Prices in Market Equilibrium.' Econometrica, 63(4), 841-890.",
+    "Conlon, Christopher, and Jeff Gortmaker (2020). 'Best Practices for Differentiated Products Demand Estimation with PyBLP.' The RAND Journal of Economics, 51(4), 1108-1161.",
+    "Varadhan, Ravi, and Christophe Roland (2008). 'Simple and Globally Convergent Methods for Accelerating the Convergence of Any EM Algorithm.' Scandinavian Journal of Statistics, 35(2), 335-353."
+  ],
+  "files": [
+    {
+      "path": "data/blp_products.csv",
+      "source_url": "https://raw.githubusercontent.com/jeffgortmaker/pyblp/master/pyblp/data/blp_products.csv",
+      "sha256": "d203985e5caf6fbcf518ef4ca81748b06f749a3822277dddf8e77bc004859a01",
+      "rows": 2217,
+      "markets": 20,
+      "years": "1971-1990",
+      "description": "2,217 US automobile model-years with observed market shares, deflated prices, hpwt, air, mpd, mpg, space, firm_ids, and BLP demand/supply instruments."
+    },
+    {
+      "path": "data/blp_agents.csv",
+      "source_url": "https://raw.githubusercontent.com/jeffgortmaker/pyblp/master/pyblp/data/blp_agents.csv",
+      "sha256": "40d0c6c0fcdaf6ae2b238f89d4ae7674f9419c81191908bd5c0cf86605a05cc8",
+      "rows": 4000,
+      "markets": 20,
+      "agents_per_market": 200,
+      "weight_sum_per_market": 0.15407041388014,
+      "description": "4,000 importance-sampled consumer draws (200 per market across 20 markets) with Pakes-Pollard importance weights, 5 standard normal taste nodes (nodes0-nodes4), and household income draws."
+    }
+  ],
+  "canonical_demand_specification": {
+    "X1_linear": ["1", "hpwt", "air", "mpd", "space"],
+    "X2_nonlinear_K6": ["1", "prices", "hpwt", "air", "mpd", "prices"],
+    "V_agent_draws_K6": ["nodes0", "nodes1", "nodes2", "nodes3", "nodes4", "1/income"],
+    "instruments_MD13": [
+      "1", "hpwt", "air", "mpd", "space",
+      "demand_instruments0", "demand_instruments1", "demand_instruments2", "demand_instruments3",
+      "demand_instruments4", "demand_instruments5", "demand_instruments6", "demand_instruments7"
+    ],
+    "published_theta0": [3.612, 0.0, 4.628, 1.818, 1.05, -43.501],
+    "published_theta0_note": "Canonical BLP (1995) Table IV / PyBLP demand-only nonlinear parameters: sigma = diag(3.612, 0, 4.628, 1.818, 1.050), pi_{price, 1/income} = -43.501."
+  }
+}

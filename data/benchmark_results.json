@@ -1,0 +1,74 @@
+{
+  "hardware": {
+    "cpu": "Apple M4",
+    "arch": "arm64",
+    "os": "macOS-26.7.5-arm64-arm-64bit"
+  },
+  "single_solve_S1": {
+    "arm64_neon_compute_ms": 4.506958333333333,
+    "arm64_neon_wall_ms": 6.582582980627194,
+    "c_o3_compute_ms": 11.311355,
+    "c_o3_wall_ms": 14.101000007940456,
+    "numpy_compute_ms": 10.253792017465457,
+    "pyblp_contraction_ms": 93.7384589924477,
+    "pyblp_full_solve_ms": 1276.2532920169178,
+    "speedup_vs_c_compute": 2.5097536217145713,
+    "speedup_vs_numpy_compute": 2.275102465809082,
+    "speedup_vs_pyblp_contraction": 20.798607854694545,
+    "speedup_vs_pyblp_solve": 283.1739718066141,
+    "total_evals": 867
+  },
+  "gmm_sweep_S64": {
+    "arm64_neon_compute_ms": 308.14941666666664,
+    "arm64_neon_wall_ms": 310.8659579884261,
+    "c_o3_compute_ms": 871.586448,
+    "c_o3_wall_ms": 881.4514580008108,
+    "numpy_compute_ms": 837.2701250191312,
+    "pyblp_contraction_s8_ms": 890.7668750034645,
+    "pyblp_contraction_s64_extrap_ms": 7126.135000027716,
+    "speedup_vs_c_compute": 2.82845399296283,
+    "speedup_vs_numpy_compute": 2.7170913840308466,
+    "speedup_vs_pyblp_contraction_est": 23.125583287202016,
+    "total_evals_arm64": 62157,
+    "total_evals_c": 62163,
+    "arm64_evals_per_sec": 201710.58791013993,
+    "c_evals_per_sec": 71321.66882888477,
+    "numpy_evals_per_sec": 74223.35772290934
+  },
+  "parity": {
+    "parity_class": "A",
+    "arm64_vs_pyblp_max_abs_delta": 8.899547765395255e-13,
+    "arm64_vs_pyblp_max_rel_delta": 1.6491292890687563e-10,
+    "arm64_vs_pyblp_abs_Q0": 5.219362719799392e-10,
+    "arm64_vs_pyblp_max_abs_Q_first8": 5.372839950723574e-10,
+    "arm64_vs_c_max_abs_delta": 1.021405182655144e-14,
+    "arm64_vs_c_max_abs_Q_all64": 1.291482476517558e-10,
+    "arm64_vs_c_max_rel_Q_all64": 7.766345732268019e-14,
+    "arm64_vs_numpy_max_abs_delta": 1.1546319456101628e-14,
+    "arm64_vs_numpy_max_abs_Q_all64": 1.4279066817834973e-10,
+    "arm64_max_share_err": 7.441963711940502e-16,
+    "c_max_share_err": 7.441963711940502e-16
+  },
+  "convergence_demo": {
+    "market_index": 17,
+    "market_year": 1988,
+    "market_J": 150,
+    "squarem_evals": 45,
+    "plain_evals": 253
+  },
+  "economics": {
+    "Q0_published": 942.5928949996743,
+    "Q_min_sweep64": 796.8122798934112,
+    "beta_published": [
+      -6.485499420171848,
+      3.4292330244804603,
+      0.1728889563364029,
+      -0.15988993505436166,
+      4.424305444772909
+    ],
+    "own_elast_min": -5.673188358630448,
+    "own_elast_median": -3.973371078884557,
+    "own_elast_mean": -3.866251141066461,
+    "own_elast_max": -1.7202118958018175
+  }
+}
