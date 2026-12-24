@@ -185,6 +185,12 @@ class Arm64Asm:
     def subs(self, rd: int, rn: int, rm: int) -> None:
         self.emit(0xEB000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
 
+    def adds(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0xAB000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def umulh(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0x9BC07C00 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
     def cmp(self, rn: int, rm: int) -> None:
         self.subs(XZR, rn, rm)
 
@@ -734,6 +740,10 @@ class Arm64Asm:
         """AND Vd.16B, Vn.16B, Vm.16B."""
         self.emit(0x4E201C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
+    def bic_v16b(self, vd: int, vn: int, vm: int) -> None:
+        """BIC Vd.16B, Vn.16B, Vm.16B (Vn & ~Vm)."""
+        self.emit(0x4E601C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
     def orr_v16b(self, vd: int, vn: int, vm: int) -> None:
         """ORR Vd.16B, Vn.16B, Vm.16B (also MOV Vd.16B, Vn.16B when vn==vm)."""
         self.emit(0x4EA01C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
@@ -845,8 +855,16 @@ class Arm64Asm:
         self.emit(0x4EE0C400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def fmax_2d(self, vd: int, vn: int, vm: int) -> None:
-        """FMAX Vd.2D, Vn.2D, Vm.2D (2-wide FP64 max)."""
+        """FMAX Vd.2D, Vn.2D, Vm.2D (2-wide FP64 NaN-propagating max)."""
         self.emit(0x4E60F400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmin_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FMIN Vd.2D, Vn.2D, Vm.2D (2-wide FP64 NaN-propagating min)."""
+        self.emit(0x4EE0F400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fcmgt_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FCMGT Vd.2D, Vn.2D, Vm.2D (2-wide FP64 greater-than mask, false on NaN)."""
+        self.emit(0x6EE0E400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def fabs_2d(self, vd: int, vn: int) -> None:
         """FABS Vd.2D, Vn.2D."""
@@ -888,6 +906,14 @@ class Arm64Asm:
     def fminnm_d(self, dd: int, dn: int, dm: int) -> None:
         """FMINNM Dd, Dn, Dm (scalar FP64 minnum)."""
         self.emit(0x1E607800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fmax_d(self, dd: int, dn: int, dm: int) -> None:
+        """FMAX Dd, Dn, Dm (scalar FP64 NaN-propagating max)."""
+        self.emit(0x1E604800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fmin_d(self, dd: int, dn: int, dm: int) -> None:
+        """FMIN Dd, Dn, Dm (scalar FP64 NaN-propagating min)."""
+        self.emit(0x1E605800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
 
     def fcsel_d(self, dd: int, dn: int, dm: int, cond: str) -> None:
         """FCSEL Dd, Dn, Dm, cond."""

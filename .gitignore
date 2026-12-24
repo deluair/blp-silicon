@@ -2,5 +2,7 @@ __pycache__/
 *.py[cod]
 .DS_Store
 baselines/c/blp_c
+baselines/c/blp_c_veclib
+baselines/c/blp_c_simd
 data/oracle_*.npz
 data/plot_data.npz

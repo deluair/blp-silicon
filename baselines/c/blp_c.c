@@ -2,9 +2,13 @@
  * Matched-algorithm C baseline for BLP (1995) random-coefficients logit
  * market-share contraction mapping + Varadhan-Roland (2008) SQUAREM-3 + GMM sweep.
  *
- * Implements the EXACT SAME algorithm, stabilization, convergence criterion,
- * and binary input/output layout (`BLP1`) as `dist/blp_arm64`.
- * Compiled with: clang -O3 -mcpu=native -lm -o baselines/c/blp_c baselines/c/blp_c.c
+ * Compiled in two strict-IEEE-754 configurations from the exact same source:
+ *   1. Scalar-libm C: clang -O3 -mcpu=native -lm -o baselines/c/blp_c baselines/c/blp_c.c
+ *   2. Vector-libm C: clang -O3 -mcpu=native -fveclib=Darwin_libsystem_m \
+ *                     -DENGINE_NAME=\"c_veclib\" -lm -o baselines/c/blp_c_veclib baselines/c/blp_c.c
+ *
+ * Implements full overflow-checked input bounds validation, NaN-safe convergence
+ * and share-error checks, and explicit `converged` / `unconverged_markets` status.
  */
 
 #include <fcntl.h>
@@ -19,6 +23,10 @@
 
 #define BLP_MAGIC 0x0035393931504C42ULL
 
+#ifndef ENGINE_NAME
+#define ENGINE_NAME "c_o3"
+#endif
+
 static inline uint64_t read_cntvct(void) {
     uint64_t val;
     __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(val));
@@ -31,12 +39,31 @@ static inline uint64_t read_cntfrq(void) {
     return val;
 }
 
-static inline size_t align16(size_t off) {
-    return (off + 15ULL) & ~15ULL;
-}
-
 static inline size_t align64(size_t off) {
     return (off + 63ULL) & ~63ULL;
+}
+
+static int checked_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    return __builtin_mul_overflow(a, b, out) ? -1 : 0;
+}
+
+static int advance_section(
+    size_t *off,
+    uint64_t nbytes,
+    size_t fsize,
+    int align_after
+) {
+    uint64_t next = 0;
+    if (__builtin_add_overflow((uint64_t)(*off), nbytes, &next)) return -1;
+    if (next > (uint64_t)fsize) return -1;
+    if (align_after) {
+        uint64_t pad = 0;
+        if (__builtin_add_overflow(next, 15ULL, &pad)) return -1;
+        next = pad & ~15ULL;
+        if (next > (uint64_t)fsize) return -1;
+    }
+    *off = (size_t)next;
+    return 0;
 }
 
 typedef struct {
@@ -53,8 +80,7 @@ typedef struct {
 } BlpHeader;
 
 /* Single stabilized BLP contraction evaluation F(delta) -> delta_next.
- * Returns max_j |delta_next[j] - delta[j]|.
- * If shares_out != NULL, writes implied shares s_hat_j = x_j * phi_j.
+ * Returns NaN-propagating max_j |delta_next[j] - delta[j]|.
  */
 static double blp_contract_step(
     uint64_t J,
@@ -71,7 +97,7 @@ static double blp_contract_step(
 ) {
     double d_shift = 0.0;
     for (uint64_t j = 0; j < J; j++) {
-        if (delta[j] > d_shift) d_shift = delta[j];
+        if (isnan(delta[j]) || delta[j] > d_shift) d_shift = delta[j];
     }
     for (uint64_t j = 0; j < J; j++) {
         x[j] = exp(delta[j] - d_shift);
@@ -105,7 +131,7 @@ static double blp_contract_step(
             shares_out[j] = x[j] * phi;
         }
         double diff = fabs(dn - delta[j]);
-        if (diff > max_diff) max_diff = diff;
+        if (isnan(diff) || diff > max_diff) max_diff = diff;
     }
     return max_diff;
 }
@@ -122,11 +148,12 @@ int main(int argc, char **argv) {
         return 2;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(BlpHeader)) {
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(BlpHeader)) {
         close(fd);
         return 2;
     }
-    const uint8_t *base = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    size_t fsize = (size_t)st.st_size;
+    const uint8_t *base = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (base == MAP_FAILED) {
         perror("mmap");
@@ -148,35 +175,68 @@ int main(int argc, char **argv) {
     const uint64_t max_iters = hdr->max_iters;
     const double tol = hdr->tol;
 
-    size_t off = 80;
-    const uint64_t *market_offsets = (const uint64_t *)(base + off);
-    off = align16(off + (T + 1) * sizeof(uint64_t));
-    const double *s_obs = (const double *)(base + off);
-    off = align16(off + N * sizeof(double));
-    const double *log_s_obs = (const double *)(base + off);
-    off = align16(off + N * sizeof(double));
-    const double *delta_init = (const double *)(base + off);
-    off = align16(off + N * sizeof(double));
-    const double *X2 = (const double *)(base + off);
-    off = align16(off + N * K * sizeof(double));
-    const double *V = (const double *)(base + off);
-    off = align16(off + T * K * I * sizeof(double));
-    const double *W_agents = (const double *)(base + off);
-    off = align16(off + T * I * sizeof(double));
-    const double *M_iv = (const double *)(base + off);
-    off = align16(off + M * N * sizeof(double));
-    const double *W_gmm = (const double *)(base + off);
-    off = align16(off + M * M * sizeof(double));
-    const double *thetas = (const double *)(base + off);
-
-    uint64_t J_max = 0;
-    for (uint64_t t = 0; t < T; t++) {
-        uint64_t J = market_offsets[t + 1] - market_offsets[t];
-        if (J > J_max) J_max = J;
+    if (T < 1 || N < 1 || I < 8 || (I & 7ULL) != 0 || K < 1 || S < 1 || max_iters < 1 ||
+        !isfinite(tol) || tol < 0.0) {
+        fprintf(stderr, "Invalid header dimensions or tolerance\n");
+        return 3;
     }
 
-    /* Scratch buffers */
-    double *A = (double *)aligned_alloc(64, align64(J_max * I * sizeof(double) + 64));
+    /* Overflow-checked section bounds validation before reading payload */
+    size_t off = 80;
+    uint64_t t1 = 0, sz = 0, tmp = 0;
+
+    if (__builtin_add_overflow(T, 1ULL, &t1) || checked_mul_u64(t1, 8ULL, &sz)) return 3;
+    const uint64_t *market_offsets = (const uint64_t *)(base + off);
+    if (advance_section(&off, sz, fsize, 1) != 0) return 3;
+
+    if (checked_mul_u64(N, 8ULL, &sz)) return 3;
+    const double *s_obs = (const double *)(base + off);
+    if (advance_section(&off, sz, fsize, 1) != 0) return 3;
+    const double *log_s_obs = (const double *)(base + off);
+    if (advance_section(&off, sz, fsize, 1) != 0) return 3;
+    const double *delta_init = (const double *)(base + off);
+    if (advance_section(&off, sz, fsize, 1) != 0) return 3;
+
+    if (checked_mul_u64(N, K, &tmp) || checked_mul_u64(tmp, 8ULL, &sz)) return 3;
+    const double *X2 = (const double *)(base + off);
+    if (advance_section(&off, sz, fsize, 1) != 0) return 3;
+
+    if (checked_mul_u64(T, K, &tmp) || checked_mul_u64(tmp, I, &tmp) || checked_mul_u64(tmp, 8ULL, &sz)) return 3;
+    const double *V = (const double *)(base + off);
+    if (advance_section(&off, sz, fsize, 1) != 0) return 3;
+
+    if (checked_mul_u64(T, I, &tmp) || checked_mul_u64(tmp, 8ULL, &sz)) return 3;
+    const double *W_agents = (const double *)(base + off);
+    if (advance_section(&off, sz, fsize, 1) != 0) return 3;
+
+    if (checked_mul_u64(M, N, &tmp) || checked_mul_u64(tmp, 8ULL, &sz)) return 3;
+    const double *M_iv = (const double *)(base + off);
+    if (advance_section(&off, sz, fsize, 1) != 0) return 3;
+
+    if (checked_mul_u64(M, M, &tmp) || checked_mul_u64(tmp, 8ULL, &sz)) return 3;
+    const double *W_gmm = (const double *)(base + off);
+    if (advance_section(&off, sz, fsize, 1) != 0) return 3;
+
+    if (checked_mul_u64(S, K, &tmp) || checked_mul_u64(tmp, 8ULL, &sz)) return 3;
+    const double *thetas = (const double *)(base + off);
+    if (advance_section(&off, sz, fsize, 0) != 0) return 3;
+
+    /* Validate strictly monotonic market offsets spanning [0, N] */
+    if (market_offsets[0] != 0) return 3;
+    uint64_t J_max = 0;
+    for (uint64_t t = 0; t < T; t++) {
+        uint64_t a = market_offsets[t];
+        uint64_t b = market_offsets[t + 1];
+        if (b <= a || b > N) return 3;
+        uint64_t J = b - a;
+        if (J > J_max) J_max = J;
+    }
+    if (market_offsets[T] != N) return 3;
+
+    /* Scratch buffers (overflow-checked) */
+    uint64_t a_bytes = 0;
+    if (checked_mul_u64(J_max, I, &tmp) || checked_mul_u64(tmp, sizeof(double), &a_bytes)) return 3;
+    double *A = (double *)aligned_alloc(64, align64((size_t)a_bytes + 64));
     double *c_col = (double *)aligned_alloc(64, align64(I * sizeof(double) + 64));
     double *b_vec = (double *)aligned_alloc(64, align64(I * sizeof(double) + 64));
     double *D_vec = (double *)aligned_alloc(64, align64(I * sizeof(double) + 64));
@@ -188,10 +248,15 @@ int main(int argc, char **argv) {
     double *d_new = (double *)aligned_alloc(64, align64(J_max * sizeof(double) + 64));
     double *delta_all = (double *)aligned_alloc(64, align64(N * sizeof(double) + 64));
     double *g_vec = (double *)aligned_alloc(64, align64((M + 8) * sizeof(double)));
+    if (!A || !c_col || !b_vec || !D_vec || !x_vec || !d_cur || !d1 || !d2 || !d_try || !d_new ||
+        !delta_all || !g_vec) {
+        return 6;
+    }
 
     /* Output buffers: Q_out[S], delta_out[N], shares_out[N], iters_out[S] */
     size_t out_bytes = (S + N + N) * sizeof(double) + S * sizeof(uint64_t);
     uint8_t *out_buf = (uint8_t *)calloc(1, out_bytes);
+    if (!out_buf) return 6;
     double *Q_out = (double *)out_buf;
     double *delta_out = Q_out + S;
     double *shares_out = delta_out + N;
@@ -199,6 +264,7 @@ int main(int argc, char **argv) {
 
     uint64_t t_start = read_cntvct();
     uint64_t total_evals = 0;
+    uint64_t unconverged_markets = 0;
 
     for (uint64_t s = 0; s < S; s++) {
         const double *theta = thetas + s * K;
@@ -227,7 +293,7 @@ int main(int argc, char **argv) {
                     for (uint64_t i = 0; i < I; i++) Aj[i] += ck * Vk[i];
                 }
                 for (uint64_t i = 0; i < I; i++) {
-                    if (Aj[i] > c_col[i]) c_col[i] = Aj[i];
+                    if (isnan(Aj[i]) || Aj[i] > c_col[i]) c_col[i] = Aj[i];
                 }
             }
             for (uint64_t i = 0; i < I; i++) {
@@ -240,22 +306,25 @@ int main(int argc, char **argv) {
                 }
             }
 
-            /* 2. SQUAREM-3 contraction mapping */
+            /* 2. NaN-safe SQUAREM-3 contraction mapping */
             memcpy(d_cur, delta_init + a, J * sizeof(double));
             uint64_t m_evals = 0;
+            int converged = 0;
 
             for (uint64_t it = 0; it < max_iters; it++) {
                 double diff1 = blp_contract_step(J, I, d_cur, A, b_vec, w_t, log_s_t, x_vec, D_vec, d1, NULL);
                 m_evals++;
-                if (diff1 <= tol) {
+                if (isfinite(diff1) && diff1 <= tol) {
                     memcpy(d_cur, d1, J * sizeof(double));
+                    converged = 1;
                     break;
                 }
 
                 double diff2 = blp_contract_step(J, I, d1, A, b_vec, w_t, log_s_t, x_vec, D_vec, d2, NULL);
                 m_evals++;
-                if (diff2 <= tol) {
+                if (isfinite(diff2) && diff2 <= tol) {
                     memcpy(d_cur, d2, J * sizeof(double));
+                    converged = 1;
                     break;
                 }
 
@@ -266,12 +335,16 @@ int main(int argc, char **argv) {
                     rr += rj * rj;
                     vv += vj * vj;
                 }
-                if (vv <= 1e-30) {
+                if (!isfinite(rr) || !isfinite(vv) || vv <= 1e-30) {
                     memcpy(d_cur, d2, J * sizeof(double));
                     continue;
                 }
 
                 double alpha = -sqrt(rr / vv);
+                if (!isfinite(alpha)) {
+                    memcpy(d_cur, d2, J * sizeof(double));
+                    continue;
+                }
                 if (alpha > -1.0) alpha = -1.0;
                 else if (alpha < -64.0) alpha = -64.0;
 
@@ -286,19 +359,25 @@ int main(int argc, char **argv) {
                 double diff_new = blp_contract_step(J, I, d_try, A, b_vec, w_t, log_s_t, x_vec, D_vec, d_new, NULL);
                 m_evals++;
 
-                int ok = 1;
-                for (uint64_t j = 0; j < J; j++) {
+                int ok = isfinite(diff_new);
+                for (uint64_t j = 0; ok && j < J; j++) {
                     if (!isfinite(d_new[j]) || fabs(d_new[j]) >= 100.0) {
                         ok = 0;
-                        break;
                     }
                 }
                 if (ok) {
                     memcpy(d_cur, d_new, J * sizeof(double));
-                    if (diff_new <= tol) break;
+                    if (diff_new <= tol) {
+                        converged = 1;
+                        break;
+                    }
                 } else {
                     memcpy(d_cur, d2, J * sizeof(double));
                 }
+            }
+
+            if (!converged) {
+                unconverged_markets++;
             }
 
             memcpy(delta_all + a, d_cur, J * sizeof(double));
@@ -341,12 +420,12 @@ int main(int argc, char **argv) {
 
     double Q_min = Q_out[0];
     for (uint64_t s = 1; s < S; s++) {
-        if (Q_out[s] < Q_min) Q_min = Q_out[s];
+        if (isnan(Q_out[s]) || Q_out[s] < Q_min) Q_min = Q_out[s];
     }
     double max_share_err = 0.0;
     for (uint64_t j = 0; j < N; j++) {
         double e = fabs(shares_out[j] - s_obs[j]);
-        if (e > max_share_err) max_share_err = e;
+        if (isnan(e) || e > max_share_err) max_share_err = e;
     }
 
     int ofd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -366,7 +445,7 @@ int main(int argc, char **argv) {
     }
     close(ofd);
 
-    printf("engine=c_o3\n");
+    printf("engine=%s\n", ENGINE_NAME);
     printf("S=%llu N=%llu T=%llu I=%llu\n", (unsigned long long)S, (unsigned long long)N, (unsigned long long)T, (unsigned long long)I);
     printf("Q0=%.17g\n", Q_out[0]);
     printf("Q_min=%.17g\n", Q_min);
@@ -374,6 +453,8 @@ int main(int argc, char **argv) {
     printf("delta_last=%.17g\n", delta_out[N - 1]);
     printf("max_share_err=%.17g\n", max_share_err);
     printf("total_evals=%llu\n", (unsigned long long)total_evals);
+    printf("unconverged_markets=%llu\n", (unsigned long long)unconverged_markets);
+    printf("converged=%d\n", unconverged_markets == 0 ? 1 : 0);
     printf("compute_ticks=%llu\n", (unsigned long long)ticks);
     printf("cntfrq_hz=%llu\n", (unsigned long long)freq);
     printf("compute_ms=%.17g\n", compute_ms);

@@ -1,7 +1,8 @@
 """Independent Python BLP (1995) reference oracles: NumPy SQUAREM-3 + live PyBLP.
 
-Verifies exact FP64 contraction mapping parity and benchmarks Python baselines
-on both the single BLP 1995 solve (S=1) and the 64-point multi-sigma GMM sweep (S=64).
+Verifies exact FP64 contraction mapping parity against the official PyBLP BLP (1995)
+automobile tutorial specification (including the `space` random coefficient!) and
+benchmarks Python baselines on both S=1 and the 64-candidate multi-sigma GMM sweep.
 """
 
 from __future__ import annotations
@@ -73,17 +74,23 @@ def blp_contract_step(
     b: np.ndarray,
     w: np.ndarray,
     log_s: np.ndarray,
-) -> tuple[np.ndarray, float, np.ndarray]:
+    compute_shares: bool = False,
+) -> tuple[np.ndarray, float, np.ndarray | None]:
     """Single BLP contraction map evaluation F(delta) using stabilized exp(delta - d_shift)."""
+    if not np.all(np.isfinite(delta)):
+        nan_vec = np.full_like(delta, np.nan)
+        return nan_vec, float("nan"), (nan_vec if compute_shares else None)
     d_shift = max(0.0, float(np.max(delta)))
     x = np.exp(delta - d_shift)
     s_shift = float(np.exp(-d_shift))
     D = b * s_shift + x @ A
     r = w / D
     phi = A @ r
-    delta_next = log_s - np.log(phi) + d_shift
-    max_diff = float(np.max(np.abs(delta_next - delta)))
-    shares = x * phi
+    with np.errstate(divide="ignore", invalid="ignore"):
+        delta_next = log_s - np.log(phi) + d_shift
+    diffs = np.abs(delta_next - delta)
+    max_diff = float("nan") if not np.all(np.isfinite(diffs)) else float(np.max(diffs))
+    shares = (x * phi) if compute_shares else None
     return delta_next, max_diff, shares
 
 
@@ -97,10 +104,13 @@ def solve_market_squarem(
     max_iters: int,
     tol: float,
     record_trace: bool = False,
-) -> tuple[np.ndarray, np.ndarray, int, list[float]]:
-    """Varadhan-Roland (2008) SQUAREM-3 BLP market-share contraction."""
-    # Precompute stabilized A = exp(mu - c_i), b = exp(-c_i)
-    # mu = (X2_t * theta) @ V_t
+    compute_shares: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None, int, list[float], bool]:
+    """Varadhan-Roland (2008) SQUAREM-3 BLP market-share contraction.
+
+    Matches native engines identically: only computes final implied shares when
+    `compute_shares=True` (candidate 0), avoiding extra uncounted evaluations.
+    """
     mu = (X2_t * theta[None, :]) @ V_t  # (J, I)
     c = np.maximum(0.0, np.max(mu, axis=0))  # (I,)
     A = np.exp(mu - c[None, :])
@@ -109,29 +119,32 @@ def solve_market_squarem(
     delta = delta0.copy()
     evals = 0
     trace: list[float] = []
+    converged = False
 
     for _ in range(max_iters):
         d1, diff1, _ = blp_contract_step(delta, A, b, w_t, log_s_t)
         evals += 1
         if record_trace:
             trace.append(diff1)
-        if diff1 <= tol:
+        if np.isfinite(diff1) and diff1 <= tol:
             delta = d1
+            converged = True
             break
 
         d2, diff2, _ = blp_contract_step(d1, A, b, w_t, log_s_t)
         evals += 1
         if record_trace:
             trace.append(diff2)
-        if diff2 <= tol:
+        if np.isfinite(diff2) and diff2 <= tol:
             delta = d2
+            converged = True
             break
 
         r = d1 - delta
         v = (d2 - d1) - r
         rr = float(np.dot(r, r))
         vv = float(np.dot(v, v))
-        if vv <= 1e-30:
+        if not np.isfinite(rr) or not np.isfinite(vv) or vv <= 1e-30:
             delta = d2
             continue
 
@@ -145,20 +158,22 @@ def solve_market_squarem(
         d_new, diff_new, _ = blp_contract_step(d_try, A, b, w_t, log_s_t)
         evals += 1
 
-        if np.all(np.isfinite(d_new)) and float(np.max(np.abs(d_new))) < 100.0:
+        if np.isfinite(diff_new) and np.all(np.isfinite(d_new)) and float(np.max(np.abs(d_new))) < 100.0:
             delta = d_new
             if record_trace:
                 trace.append(diff_new)
             if diff_new <= tol:
+                converged = True
                 break
         else:
             delta = d2
             if record_trace:
                 trace.append(diff2)
 
-    # Final implied share verification at converged delta
-    _, _, shares = blp_contract_step(delta, A, b, w_t, log_s_t)
-    return delta, shares, evals, trace
+    shares = None
+    if compute_shares:
+        _, _, shares = blp_contract_step(delta, A, b, w_t, log_s_t, compute_shares=True)
+    return delta, shares, evals, trace, converged
 
 
 def solve_market_plain(
@@ -182,7 +197,7 @@ def solve_market_plain(
     for k in range(1, max_iters + 1):
         delta, diff, _ = blp_contract_step(delta, A, b, w_t, log_s_t)
         trace.append(diff)
-        if diff <= tol:
+        if np.isfinite(diff) and diff <= tol:
             return delta, k, trace
     return delta, max_iters, trace
 
@@ -195,6 +210,7 @@ def run_numpy_solver(data: dict) -> dict:
     delta_first = np.empty(N, dtype=np.float64)
     shares_first = np.empty(N, dtype=np.float64)
     delta_buf = np.empty(N, dtype=np.float64)
+    unconverged = 0
 
     t0 = time.perf_counter()
     for s in range(S):
@@ -202,7 +218,7 @@ def run_numpy_solver(data: dict) -> dict:
         tot_evals = 0
         for t in range(T):
             a, b = int(offs[t]), int(offs[t + 1])
-            d_t, sh_t, ev_t, _ = solve_market_squarem(
+            d_t, sh_t, ev_t, _, conv_t = solve_market_squarem(
                 data["delta_init"][a:b],
                 data["X2"][a:b],
                 data["V"][t],
@@ -211,10 +227,14 @@ def run_numpy_solver(data: dict) -> dict:
                 theta,
                 data["max_iters"],
                 data["tol"],
+                compute_shares=(s == 0),
             )
+            if not conv_t:
+                unconverged += 1
             delta_buf[a:b] = d_t
             if s == 0:
                 delta_first[a:b] = d_t
+                assert sh_t is not None
                 shares_first[a:b] = sh_t
             tot_evals += ev_t
 
@@ -222,18 +242,33 @@ def run_numpy_solver(data: dict) -> dict:
         Q_out[s] = float(g @ (data["W_gmm"] @ g))
         iters_out[s] = tot_evals
     compute_ms = (time.perf_counter() - t0) * 1000.0
+    sh_errs = np.abs(shares_first - data["s_obs"])
+    max_sh_err = float("nan") if not np.all(np.isfinite(sh_errs)) else float(np.max(sh_errs))
     return {
         "Q": Q_out,
         "delta": delta_first,
         "shares": shares_first,
         "iters": iters_out,
         "compute_ms": compute_ms,
-        "max_share_err": float(np.max(np.abs(shares_first - data["s_obs"]))),
+        "max_share_err": max_sh_err,
+        "unconverged_markets": unconverged,
+        "converged": unconverged == 0,
     }
 
 
+def theta_to_pyblp_sigma_pi(th: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Map compact K=6 theta [const, hpwt, air, mpd, space, pi_{p/y}] to PyBLP (sigma, pi).
+
+    Official PyBLP BLP (1995) tutorial X2 ordering: `1 + prices + hpwt + air + mpd + space`,
+    with sigma_price = 0 fixed and pi_{price, 1/income} = th[5].
+    """
+    sigma = np.diag([th[0], 0.0, th[1], th[2], th[3], th[4]]).astype(np.float64)
+    pi = np.array([[0.0], [th[5]], [0.0], [0.0], [0.0], [0.0]], dtype=np.float64)
+    return sigma, pi
+
+
 def run_pyblp_oracle(data_dir: pathlib.Path, thetas: np.ndarray) -> dict:
-    """Run live official `pyblp` on the exact same BLP 1995 problem and parameter vector(s)."""
+    """Run live official `pyblp` on the canonical BLP (1995) tutorial specification (incl. `space`)."""
     import pyblp
 
     pyblp.options.verbose = False
@@ -241,7 +276,7 @@ def run_pyblp_oracle(data_dir: pathlib.Path, thetas: np.ndarray) -> dict:
     agent_data = pd.read_csv(data_dir / "blp_agents.csv")
     product_formulations = (
         pyblp.Formulation("1 + hpwt + air + mpd + space"),
-        pyblp.Formulation("1 + prices + hpwt + air + mpd"),
+        pyblp.Formulation("1 + prices + hpwt + air + mpd + space"),
     )
     agent_formulation = pyblp.Formulation("0 + I(1 / income)")
     problem = pyblp.Problem(product_formulations, product_data, agent_formulation, agent_data)
@@ -254,9 +289,9 @@ def run_pyblp_oracle(data_dir: pathlib.Path, thetas: np.ndarray) -> dict:
 
     t0 = time.perf_counter()
     for s in range(S):
-        th = thetas[s]
-        sigma = np.diag(th[:5])
-        pi = np.array([[0.0], [th[5]], [0.0], [0.0], [0.0]], dtype=np.float64)
+        sigma, pi = theta_to_pyblp_sigma_pi(thetas[s])
+        # Optimization("return") evaluates the exact 1-step GMM objective, beta, Jacobian,
+        # and SE at the fixed (sigma, pi) with zero outer optimization iterations.
         res = problem.solve(
             sigma=sigma,
             pi=pi,
@@ -311,6 +346,8 @@ def main() -> None:
         "numpy_Q_min": float(np.min(np_res["Q"])),
         "numpy_total_evals": int(np.sum(np_res["iters"])),
         "numpy_max_share_err": np_res["max_share_err"],
+        "numpy_converged": np_res["converged"],
+        "numpy_unconverged_markets": np_res["unconverged_markets"],
     }
 
     if args.with_pyblp:

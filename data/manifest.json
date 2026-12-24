@@ -27,16 +27,36 @@
       "description": "4,000 importance-sampled consumer draws (200 per market across 20 markets) with Pakes-Pollard importance weights, 5 standard normal taste nodes (nodes0-nodes4), and household income draws."
     }
   ],
+  "generated_binaries": [
+    {
+      "path": "data/blp1995_single.bin",
+      "sha256": "ce3141451cfe34a050cbdefa10e812adb4edc6748a1298fe26f569ecf46f52bf",
+      "bytes": 615888,
+      "S": 1,
+      "note": "Aligned BLP1 binary input for canonical BLP (1995) published nonlinear parameter vector (incl. space random coefficient)."
+    },
+    {
+      "path": "data/blp1995_sweep64.bin",
+      "sha256": "0537d21c349feab663f05aab38f84aec5e7a973e88c32eaf15677a1cd7681d63",
+      "bytes": 618912,
+      "S": 64,
+      "note": "Aligned BLP1 binary input for 64 strictly distinct multi-sigma GMM sweep candidates around canonical BLP (1995)."
+    }
+  ],
   "canonical_demand_specification": {
+    "pyblp_tutorial_reference": "https://pyblp.readthedocs.io/en/stable/_notebooks/tutorial/blp.html",
     "X1_linear": ["1", "hpwt", "air", "mpd", "space"],
-    "X2_nonlinear_K6": ["1", "prices", "hpwt", "air", "mpd", "prices"],
-    "V_agent_draws_K6": ["nodes0", "nodes1", "nodes2", "nodes3", "nodes4", "1/income"],
+    "X2_pyblp_nonlinear": ["1", "prices", "hpwt", "air", "mpd", "space"],
+    "pyblp_sigma_diag": [3.612, 0.0, 4.628, 1.818, 1.05, 2.056],
+    "pyblp_pi_col": [0.0, -43.501, 0.0, 0.0, 0.0, 0.0],
+    "X2_compact_K6": ["1", "hpwt", "air", "mpd", "space", "prices"],
+    "V_compact_K6": ["nodes0", "nodes1", "nodes2", "nodes3", "nodes4", "1/income"],
     "instruments_MD13": [
       "1", "hpwt", "air", "mpd", "space",
       "demand_instruments0", "demand_instruments1", "demand_instruments2", "demand_instruments3",
       "demand_instruments4", "demand_instruments5", "demand_instruments6", "demand_instruments7"
     ],
-    "published_theta0": [3.612, 0.0, 4.628, 1.818, 1.05, -43.501],
-    "published_theta0_note": "Canonical BLP (1995) Table IV / PyBLP demand-only nonlinear parameters: sigma = diag(3.612, 0, 4.628, 1.818, 1.050), pi_{price, 1/income} = -43.501."
+    "published_theta0_compact": [3.612, 4.628, 1.818, 1.05, 2.056, -43.501],
+    "published_theta0_note": "Exact official PyBLP BLP (1995) automobile tutorial demand specification: X2 = 1 + prices + hpwt + air + mpd + space, sigma = diag(3.612, 0, 4.628, 1.818, 1.050, 2.056) paired with nodes0..nodes4 (skipping zero sigma_price), and pi_{price, 1/income} = -43.501."
   }
 }

@@ -21,7 +21,7 @@ def test_binary_size_under_64k() -> None:
 
 def test_zero_undefined_symbols() -> None:
     proc = subprocess.run(["nm", "-u", str(BINARY)], check=False, capture_output=True, text=True)
-    # `nm -u` on a pure-syscall Mach-O prints empty stdout (or "no symbols" to stderr)
+    # `nm -u` on a pure-syscall Mach-O prints empty stdout (no libc/libm imports)
     assert proc.stdout.strip() == "", f"Unexpected undefined symbols:\n{proc.stdout}"
 
 
@@ -30,12 +30,12 @@ def test_codesign_valid() -> None:
     assert proc.returncode == 0, f"codesign failed:\n{proc.stderr}"
 
 
-def test_neon_opcodes_and_clean_prologue() -> None:
+def test_neon_opcodes_and_full_reg31_audit() -> None:
     proc = subprocess.run(["otool", "-tvj", str(BINARY)], check=True, capture_output=True, text=True)
     lines = [ln for ln in proc.stdout.splitlines() if "\t" in ln]
     disasm = proc.stdout
 
-    # Verify genuine 128-bit NEON FP64 instructions are emitted
+    # Verify genuine 128-bit NEON FP64 instructions are emitted (NaN-propagating fmax/fmin + fcmgt)
     required_opcodes = [
         "fmla.2d",
         "fmul.2d",
@@ -46,8 +46,10 @@ def test_neon_opcodes_and_clean_prologue() -> None:
         "frintn.2d",
         "fcvtns.2d",
         "shl.2d",
-        "fmaxnm.2d",
-        "fminnm.2d",
+        "fmax.2d",
+        "fmin.2d",
+        "fcmgt.2d",
+        "bic.16b",
     ]
     for op in required_opcodes:
         assert op in disasm, f"Missing required 128-bit NEON opcode: {op}"
@@ -56,10 +58,20 @@ def test_neon_opcodes_and_clean_prologue() -> None:
     assert "svc\t#0x80" in disasm, "Missing direct XNU syscall svc #0x80"
     assert "CNTVCT_EL0" in disasm and "CNTFRQ_EL0" in disasm, "Missing ARM64 monotonic counter reads"
 
-    # CRITICAL ARM64 GUARD: ZERO `mov x*, sp` in entry prologue (first 32 instructions)
-    prologue = "\n".join(lines[:32])
-    bad_mov_sp = re.search(r"\bmov\s+x\d+,\s*sp\b", prologue)
-    assert bad_mov_sp is None, f"Forbidden `mov x*, sp` found in entry prologue:\n{prologue}"
+    # FULL DISASSEMBLY REG-31 AUDIT (every instruction, not just prologue):
+    # 1. Misencoded `ORR Xd, XZR, X31` disassembles as `mov xN, xzr` (zeroes register instead of copying SP!)
+    bad_mov_xzr = [ln for ln in lines if re.search(r"\bmov\s+x\d+,\s*xzr\b", ln)]
+    assert bad_mov_xzr == [], "Misencoded reg-31 `mov x*, xzr` found:\n" + "\n".join(bad_mov_xzr)
+
+    # 2. Every `mov xN, sp` anywhere in the binary must be a valid `ADD Xd, SP, #0` (0x910003e0 | rd),
+    #    and none may appear in the entry prologue (first 32 instructions).
+    for idx, ln in enumerate(lines):
+        m = re.search(r"\t([0-9a-f]{8})\tmov\s+x(\d+),\s*sp\b", ln)
+        if m:
+            word = int(m.group(1), 16)
+            rd = int(m.group(2))
+            assert word == (0x910003E0 | rd), f"Unexpected encoding for mov x{rd}, sp: {ln}"
+            assert idx >= 32, f"Unexpected `mov x{rd}, sp` in entry prologue (instr {idx}): {ln}"
 
 
 def test_zero_private_path_leaks_and_zero_workflows() -> None:
@@ -71,7 +83,6 @@ def test_zero_private_path_leaks_and_zero_workflows() -> None:
         if ".git" in path.parts or "__pycache__" in path.parts:
             continue
         if path.is_file() and path.suffix in TEXT_SUFFIXES:
-            # Skip self-regex definition in this test file's pattern line
             content = path.read_text(encoding="utf-8", errors="ignore")
             for lineno, line in enumerate(content.splitlines(), start=1):
                 if path.resolve() == pathlib.Path(__file__).resolve() and "PRIVATE_PATH_RE" in line:
@@ -85,6 +96,6 @@ if __name__ == "__main__":
     test_binary_size_under_64k()
     test_zero_undefined_symbols()
     test_codesign_valid()
-    test_neon_opcodes_and_clean_prologue()
+    test_neon_opcodes_and_full_reg31_audit()
     test_zero_private_path_leaks_and_zero_workflows()
-    print("PASS: test_binary_hygiene (all 5 checks)")
+    print("PASS: test_binary_hygiene (all 5 checks, full disassembly reg-31 audit)")

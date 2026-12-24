@@ -1,14 +1,18 @@
 """Pure raw ARM64+NEON machine-code builder for `dist/blp_arm64`.
 
 Emits a standalone macOS Apple Silicon Mach-O executable directly from Python
-stdlib (zero clang, zero as, zero ld, zero libc, zero libm):
+stdlib (zero clang, zero as, zero ld, zero libc, zero libm; `nm -u` empty):
   - Direct XNU BSD syscalls (`svc #0x80`) for open/lseek/mmap/write/close/exit
+  - Overflow-checked input header, bounds, alignment (`I >= 8, I % 8 == 0`), and
+    monotonic market-offset validation before touching payload memory
   - Hardware monotonic timer (`isb` + `mrs cntvct_el0` / `cntfrq_el0`)
-  - 4-wide (2x128-bit) NEON FP64 Cody-Waite + degree-12 Horner `exp` (< 4e-16 rel err)
-  - Full-precision FP64 IEEE-754 `log` (< 5e-16 rel err)
+  - 4-wide (2x128-bit) NEON FP64 Cody-Waite + degree-12 Horner `exp` (max rel err
+    3.41e-16 on [-500, 500], NaN-preserving, proper underflow-to-zero for x < -708)
+  - Full-precision FP64 IEEE-754 `log` with NaN / negative / +-0 / +Inf / subnormal guards
   - 4-row register-blocked 128-bit NEON `FMLA.2D` contraction kernel
-  - Varadhan-Roland (2008) SQUAREM-3 fixed-point accelerator + concentrated GMM sweep
-  - 17-digit scientific FP64 stdout formatter + raw IEEE-754 binary output
+  - NaN-safe Varadhan-Roland (2008) SQUAREM-3 fixed-point accelerator with explicit
+    convergence status (`converged`, `unconverged_markets`) + concentrated GMM sweep
+  - Non-finite-safe 17-digit scientific FP64 stdout formatter (`nan`/`inf`/`-inf`)
 """
 
 from __future__ import annotations
@@ -90,6 +94,7 @@ ST_CUR_T = 400
 ST_CUR_AOFF = 408
 ST_CUR_SEVALS = 416
 ST_CUR_MEVALS = 424
+ST_UNCONV = 432
 ST_SIZE = 512
 
 
@@ -109,6 +114,7 @@ def _add_math_constants(asm: Arm64Asm) -> None:
     asm.add_f64_const("k_sqrt2", math.sqrt(2.0))
     asm.add_f64_const("k_half", 0.5)
     asm.add_f64_const("k_two", 2.0)
+    asm.add_f64_const("k_two54", float(1 << 54))
     asm.add_f64_const("k_ln2_hi_s", float.fromhex("0x1.62e42fee00000p-1"))
     asm.add_f64_const("k_ln2_lo_s", 1.90821492927058770002e-10)
     for k in (19, 17, 15, 13, 11, 9, 7, 5, 3, 1):
@@ -152,13 +158,18 @@ def _emit_inline_exp_4d(asm: Arm64Asm) -> None:
     """Compute 4x FP64 exp in-place on (v0.2d, v1.2d) -> (v0.2d, v1.2d).
 
     Requires v14..v31 preloaded via `_load_exp_const_regs`.
-    Clobbers v2..v9. Preserves v10..v31 and all GP registers.
+    NaN-preserving (`fmax.2d`/`fmin.2d`) and underflows `x < -708.0` cleanly to `0.0`.
+    Clobbers v2..v11. Preserves v12..v31 and all GP registers.
     """
-    # Clamp x to [-708, 709]
-    asm.fmaxnm_2d(0, 0, 16)
-    asm.fmaxnm_2d(1, 1, 16)
-    asm.fminnm_2d(0, 0, 17)
-    asm.fminnm_2d(1, 1, 17)
+    # Detect true underflow (x < -708.0; false for NaN) before clamping
+    asm.fcmgt_2d(10, 16, 0)  # mask0 = (-708.0 > v0)
+    asm.fcmgt_2d(11, 16, 1)  # mask1 = (-708.0 > v1)
+
+    # NaN-propagating clamp to [-708, 709]
+    asm.fmax_2d(0, 0, 16)
+    asm.fmax_2d(1, 1, 16)
+    asm.fmin_2d(0, 0, 17)
+    asm.fmin_2d(1, 1, 17)
 
     # k = round(x / ln2); r = (x - k*ln2_hi) - k*ln2_lo
     asm.fmul_2d(2, 0, 18)
@@ -173,10 +184,8 @@ def _emit_inline_exp_4d(asm: Arm64Asm) -> None:
     asm.fmls_2d(1, 3, 20)
 
     # Degree-12 Horner with ping-pong accumulators (v6/v7 <-> v8/v9)
-    # Start: p = c12 (v21)
     asm.orr_v16b(6, 21, 21)
     asm.orr_v16b(7, 21, 21)
-    # 12 steps: c11(v22)..c2(v31), c1(v15), c0(v15)
     coeff_regs = list(range(22, 32)) + [15, 15]
     cur0, cur1 = 6, 7
     nxt0, nxt1 = 8, 9
@@ -187,7 +196,6 @@ def _emit_inline_exp_4d(asm: Arm64Asm) -> None:
         asm.fmla_2d(nxt1, cur1, 1)
         cur0, nxt0 = nxt0, cur0
         cur1, nxt1 = nxt1, cur1
-    # 12 is even, so final polynomial sits in cur0=6, cur1=7
 
     # Scale by 2^k: ((ki + 1023) << 52) as IEEE-754 FP64
     asm.add_2d(4, 4, 14)
@@ -197,14 +205,20 @@ def _emit_inline_exp_4d(asm: Arm64Asm) -> None:
     asm.fmul_2d(0, cur0, 4)
     asm.fmul_2d(1, cur1, 5)
 
+    # Zero true underflow lanes (x < -708.0) while preserving NaN
+    asm.bic_v16b(0, 0, 10)
+    asm.bic_v16b(1, 1, 11)
+
 
 def _emit_inline_exp_2d(asm: Arm64Asm) -> None:
     """Compute 2x FP64 exp in-place on v0.2d -> v0.2d (constants in v14..v31).
 
-    Clobbers v2, v4, v6, v7. Preserves v1, v3, v5, v8..v31.
+    NaN-preserving (`fmax.2d`/`fmin.2d`) and underflows `x < -708.0` cleanly to `0.0`.
+    Clobbers v2, v3, v4, v6, v7. Preserves v1, v5, v8..v31.
     """
-    asm.fmaxnm_2d(0, 0, 16)
-    asm.fminnm_2d(0, 0, 17)
+    asm.fcmgt_2d(3, 16, 0)  # mask = (-708.0 > v0)
+    asm.fmax_2d(0, 0, 16)
+    asm.fmin_2d(0, 0, 17)
     asm.fmul_2d(2, 0, 18)
     asm.frintn_2d(2, 2)
     asm.fcvtns_2d(4, 2)
@@ -222,18 +236,58 @@ def _emit_inline_exp_2d(asm: Arm64Asm) -> None:
     asm.add_2d(4, 4, 14)
     asm.shl_2d(4, 4, 52)
     asm.fmul_2d(0, cur, 4)
+    asm.bic_v16b(0, 0, 3)
 
 
 def _emit_log_d_subroutine(asm: Arm64Asm) -> None:
-    """Standalone raw ARM64 FP64 ln(d0) -> d0 (< 5e-16 max relative error).
+    """Standalone raw ARM64 FP64 ln(d0) -> d0 with full IEEE-754 domain guards.
 
-    Preserves all callee-saved regs (x19-x28, d8-d15).
+    Handles NaN, negative inputs (returns qNaN), +-0.0 (returns -Inf), +Inf (returns +Inf),
+    and positive subnormals (normalizes via 2^54 scaling).
+    Preserves all callee-saved regs (x19-x28, d8-d15) and x4-x18.
     Clobbers x0-x3, d0-d6.
     """
     asm.label("_log_d")
     asm.fmov_x_d(0, 0)  # x0 = raw uint64 bits of x
+
+    # Sign bit check: negative or -0.0 or -NaN
+    asm.tbz(0, 63, "_log_d_nonneg")
+    asm.lsl_imm(1, 0, 1)  # drop sign bit
+    asm.cbz(1, "_log_d_ret_neginf")  # -0.0 -> -Inf
+    asm.label("_log_d_ret_nan")
+    asm.mov_imm64(0, 0x7FF8000000000000)  # canonical qNaN
+    asm.fmov_d_x(0, 0)
+    asm.ret()
+
+    asm.label("_log_d_ret_neginf")
+    asm.mov_imm64(0, 0xFFF0000000000000)  # -Inf
+    asm.fmov_d_x(0, 0)
+    asm.ret()
+
+    asm.label("_log_d_nonneg")
+    asm.cbz(0, "_log_d_ret_neginf")  # +0.0 -> -Inf
+    asm.lsr_imm(1, 0, 52)  # x1 = biased exponent (0..2047)
+    asm.movz(2, 0x7FF)
+    asm.cmp(1, 2)
+    asm.b_cond("ne", "_log_d_finite")
+    # exp == 0x7FF: +Inf if mantissa == 0, else +NaN
+    asm.mov_imm64(2, 0x000FFFFFFFFFFFFF)
+    asm.and_reg(2, 0, 2)
+    asm.cbnz(2, "_log_d_ret_nan")
+    asm.ret()  # d0 already holds +Inf
+
+    asm.label("_log_d_finite")
+    asm.movz(3, 1023)  # bias for normal numbers
+    asm.cbnz(1, "_log_d_normal")
+    # Positive subnormal: multiply by 2^54 to normalize, adjust bias by +54
+    asm.ldr_d_lit(2, "k_two54")
+    asm.fmul_d(0, 0, 2)
+    asm.fmov_x_d(0, 0)
     asm.lsr_imm(1, 0, 52)
-    asm.sub_imm(1, 1, 1023)  # x1 = signed int64 exponent e
+    asm.movz(3, 1077)  # 1023 + 54
+
+    asm.label("_log_d_normal")
+    asm.sub(1, 1, 3)  # x1 = signed int64 exponent e
 
     # m_bits = (u & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
     asm.mov_imm64(2, 0x000FFFFFFFFFFFFF)
@@ -279,14 +333,38 @@ def _emit_log_d_subroutine(asm: Arm64Asm) -> None:
 
 
 def _emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
-    """Print D0 in 17-significant-digit scientific format `[-]d.dddddddddddddddde±dd` via SYS_write.
+    """Print D0 in 17-significant-digit scientific format `[-]d.dddddddddddddddde+-dd` via SYS_write.
 
+    Guards against NaN / +Inf / -Inf (prints `nan`, `inf`, `-inf` without looping).
     Zero libc! Preserves x19-x28, d8-d15, FP, LR. Clobbers x0-x16, d0-d5.
     """
     asm.label("_print_f64_17")
     asm.stp_pre(FP, LR, SP, -16)
     asm.sub_imm(SP, SP, 64)  # buffer at SP[0..63]
 
+    # Guard non-finite inputs first via raw IEEE-754 exponent bits (0x7FF)
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(10, 9, 52, 11)
+    asm.movz(11, 0x7FF)
+    asm.cmp(10, 11)
+    asm.b_cond("ne", "_pf17_is_finite")
+    asm.mov_imm64(11, 0x000FFFFFFFFFFFFF)
+    asm.and_reg(11, 9, 11)
+    asm.cbnz(11, "_pf17_print_nan")
+    asm.tbnz(9, 63, "_pf17_print_neginf")
+    emit_write_literal(asm, "s_pf17_inf", b"inf")
+    asm.b("_pf17_ret")
+    asm.label("_pf17_print_neginf")
+    emit_write_literal(asm, "s_pf17_neginf", b"-inf")
+    asm.b("_pf17_ret")
+    asm.label("_pf17_print_nan")
+    emit_write_literal(asm, "s_pf17_nan", b"nan")
+    asm.label("_pf17_ret")
+    asm.add_imm(SP, SP, 64)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+    asm.label("_pf17_is_finite")
     # Check if d0 == 0.0
     asm.fcmp_d_zero(0)
     asm.b_cond("ne", "_pf17_nonzero")
@@ -297,9 +375,7 @@ def _emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
     asm.movz(2, 1)
     asm.movz(16, SYS_WRITE)
     asm.svc(0x80)
-    asm.add_imm(SP, SP, 64)
-    asm.ldp_post(FP, LR, SP, 16)
-    asm.ret()
+    asm.b("_pf17_ret")
 
     asm.label("_pf17_nonzero")
     # x8 = cursor into SP buffer
@@ -311,7 +387,7 @@ def _emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
     asm.fneg_d(0, 0)
     asm.label("_pf17_pos")
 
-    # Normalize d0 into [1.0, 10.0), tracking signed decimal exponent in x9
+    # Normalize finite positive d0 into [1.0, 10.0), tracking signed decimal exponent in x9
     asm.movz(9, 0)  # exp10 = 0
     asm.ldr_d_lit(1, "k_1e16")
     asm.ldr_d_lit(2, "k_1e_neg16")
@@ -363,7 +439,7 @@ def _emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
     asm.label("_pf17_sig_ok")
 
     # Write 17 digits into SP+40..SP+56 backwards, then emit d[0] + '.' + d[1..16]
-    asm.add_imm(13, SP, 57)  # cursor backwards
+    asm.add_imm(13, SP, 57)
     asm.movz(12, 10)
     asm.movz(14, 17)
     asm.label("_pf17_dloop")
@@ -404,7 +480,6 @@ def _emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
     asm.strb_post(7, 8, 1)
 
     asm.label("_pf17_edig")
-    # Handle 3-digit exponents (>=100) or 2-digit exponents
     asm.movz(12, 100)
     asm.cmp(9, 12)
     asm.b_cond("lt", "_pf17_e2")
@@ -427,9 +502,20 @@ def _emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
     asm.movz(0, 1)
     asm.movz(16, SYS_WRITE)
     asm.svc(0x80)
+    asm.b("_pf17_ret")
 
-    asm.add_imm(SP, SP, 64)
-    asm.ldp_post(FP, LR, SP, 16)
+
+def _emit_checked_mul_subroutine(asm: Arm64Asm) -> None:
+    """Unsigned 64-bit checked multiply: x0 = x0 * x1; exits with code 3 on overflow.
+
+    Clobbers x2 only. Preserves x1, x3-x28.
+    """
+    asm.label("_checked_mul")
+    asm.umulh(2, 0, 1)
+    asm.cbz(2, "_cmul_ok")
+    emit_exit(asm, 3)
+    asm.label("_cmul_ok")
+    asm.mul(0, 0, 1)
     asm.ret()
 
 
@@ -440,9 +526,9 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
       x0 = delta_in ptr
       x1 = delta_next ptr
       x2 = shares_out ptr (0 if not needed)
-      x28 = STATE ptr (reads ST_CUR_J, ST_I, ST_A, ST_BVEC, ST_DVEC, ST_XVEC, ST_CUR_WT, ST_CUR_LOGS)
+      x28 = STATE ptr
     Output:
-      d0 = max_j |delta_next[j] - delta_in[j]|
+      d0 = max_j |delta_next[j] - delta_in[j]| (NaN-propagating via `fmax`)
     Preserves x19-x28, d8-d15, FP, LR.
     """
     asm.label("_blp_contract")
@@ -458,27 +544,26 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
     asm.mov(19, 0)  # x19 = delta_in
     asm.mov(20, 1)  # x20 = delta_next
     asm.mov(21, 2)  # x21 = shares_out (or 0)
-    asm.ldr(22, 28, ST_CUR_J)  # x22 = J
-    asm.ldr(23, 28, ST_I)  # x23 = I (multiple of 8)
+    asm.ldr(22, 28, ST_CUR_J)  # x22 = J (>= 1 validated)
+    asm.ldr(23, 28, ST_I)  # x23 = I (>= 8, multiple of 8 validated)
     asm.ldr(24, 28, ST_A)  # x24 = A base
     asm.ldr(25, 28, ST_XVEC)  # x25 = x_vec
     asm.ldr(26, 28, ST_DVEC)  # x26 = D_vec
 
-    # ---- Phase A: d_shift = max(0.0, max_j delta_in[j]) -> d8 ----
+    # ---- Phase A: d_shift = max(0.0, max_j delta_in[j]) -> d8 (NaN-propagating `fmax`) ----
     asm.ldr_d_lit(8, "k_zero")
     asm.mov(0, 19)
     asm.mov(1, 22)
     asm.label("_cs_max_loop")
     asm.ldr_d_post(1, 0, 8)
-    asm.fmaxnm_d(8, 8, 1)
+    asm.fmax_d(8, 8, 1)
     asm.subs_imm(1, 1, 1)
     asm.b_cond("ne", "_cs_max_loop")
 
-    # ---- Phase B: x_vec[j] = exp(delta_in[j] - d_shift) via NEON exp_2d, and s_shift = exp(-d_shift) -> d9 ----
+    # ---- Phase B: x_vec[j] = exp(delta_in[j] - d_shift) via NEON exp_2d, s_shift = exp(-d_shift) -> d9 ----
     _load_exp_const_regs(asm)
     asm.dup_2d_elem0(10, 8)  # v10.2d = {d_shift, d_shift}
 
-    # Compute s_shift = exp(-d_shift) using exp_2d
     asm.fneg_d(0, 8)
     asm.dup_2d_elem0(0, 0)
     _emit_inline_exp_2d(asm)
@@ -523,7 +608,6 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
     asm.cbz(14, "_cs_D_rem")
 
     asm.label("_cs_D_4row_loop")
-    # Broadcast x[j..j+3] into v16..v19
     asm.ldp_d(16, 17, 10, 0)
     asm.ldp_d(18, 19, 10, 16)
     asm.add_imm(10, 10, 32)
@@ -631,8 +715,7 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
     # ---- Phase E: phi = A @ r (4-row register-blocked NEON FMLA.2D) + log update ----
     # d9 = max_diff = 0.0; d8 still holds d_shift!
     asm.ldr_d_lit(9, "k_zero")
-    asm.movz(10, 0)  # j = 0 (stored across _log_d calls? Use stack or x19..x26? Better: save j in x11? Wait: _log_d ONLY clobbers x0-x3, d0-d6!)
-    # YES! _log_d ONLY clobbers x0-x3, d0-d6! So x4-x17, x19-x28, d7-d31 are ALL preserved across _log_d!
+    asm.movz(10, 0)  # j = 0 (_log_d only clobbers x0-x3, d0-d6!)
     asm.mov(11, 24)  # x11 = A_row_base
     asm.lsl_imm(12, 23, 3)  # x12 = row_stride = I * 8
     asm.lsl_imm(13, 12, 2)  # x13 = 4 * row_stride
@@ -679,7 +762,7 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
     asm.subs_imm(5, 5, 1)
     asm.b_cond("ne", "_cs_phi_4row_inner")
 
-    # Reduce 4 row accumulators into d16, d17, d18, d19 (preserved across _log_d!)
+    # Reduce 4 row accumulators into d16..d19 (preserved across _log_d!)
     asm.fadd_2d(0, 0, 1)
     asm.faddp_d(16, 0)
     asm.fadd_2d(2, 2, 3)
@@ -689,7 +772,6 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
     asm.fadd_2d(6, 6, 7)
     asm.faddp_d(19, 6)
 
-    # Update j..j+3 (x10 = current index j)
     for k in range(4):
         phi_reg = 16 + k
         asm.fmov_d(0, phi_reg)
@@ -699,7 +781,6 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
         asm.fadd_d(1, 1, 8)  # dn = log_s - log(phi) + d_shift
         asm.str_d_reg_lsl3(1, 20, 10)  # delta_next[j] = dn
 
-        # If shares_out != 0: shares_out[j] = x_vec[j] * phi_k
         skip_sh = f"_cs_nosh4_{k}"
         asm.cbz(21, skip_sh)
         asm.ldr_d_reg_lsl3(2, 25, 10)
@@ -707,11 +788,11 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
         asm.str_d_reg_lsl3(2, 21, 10)
         asm.label(skip_sh)
 
-        # max_diff = max(max_diff, |dn - delta_in[j]|)
+        # NaN-propagating max_diff = fmax(max_diff, |dn - delta_in[j]|)
         asm.ldr_d_reg_lsl3(2, 19, 10)
         asm.fsub_d(2, 1, 2)
         asm.fabs_d(2, 2)
-        asm.fmaxnm_d(9, 9, 2)
+        asm.fmax_d(9, 9, 2)
         asm.add_imm(10, 10, 1)
 
     asm.add(11, 11, 13)
@@ -765,7 +846,7 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d_reg_lsl3(2, 19, 10)
     asm.fsub_d(2, 1, 2)
     asm.fabs_d(2, 2)
-    asm.fmaxnm_d(9, 9, 2)
+    asm.fmax_d(9, 9, 2)
     asm.add_imm(10, 10, 1)
     asm.add(11, 11, 12)
     asm.subs_imm(14, 14, 1)
@@ -810,7 +891,6 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     # ENTRY POINT (`LC_MAIN`: x0 = argc, x1 = argv)
     # =====================================================================
     asm.label("_main")
-    # Save argv[1] and argv[2]; check argc >= 3
     asm.cmp_imm(0, 3)
     asm.b_cond("ge", "_args_ok")
     emit_write_literal(asm, "s_usage", b"Usage: blp_arm64 <input.bin> <output.bin>\n")
@@ -831,53 +911,212 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(0, 21, 0)
     asm.mov_imm64(1, BLP_MAGIC)
     asm.cmp(0, 1)
-    asm.b_cond("eq", "_magic_ok")
-    emit_exit(asm, 3)
-    asm.label("_magic_ok")
+    asm.b_cond("ne", "_bad_input")
 
-    # Read header fields temporarily into x9..x15 to compute J_max & arena size
+    # Load header dimensions & validate positive / alignment / finite tol BEFORE dereferencing payload
     asm.ldr(9, 21, 8)  # T
     asm.ldr(10, 21, 16)  # N
     asm.ldr(11, 21, 24)  # I
     asm.ldr(12, 21, 32)  # K
     asm.ldr(13, 21, 40)  # M
     asm.ldr(14, 21, 48)  # S
+    asm.ldr(15, 21, 56)  # max_iters
 
-    # Compute J_max over market_offsets at base + 80
+    asm.cbz(9, "_bad_input")  # T >= 1
+    asm.cbz(10, "_bad_input")  # N >= 1
+    asm.cmp_imm(11, 8)
+    asm.b_cond("lo", "_bad_input")  # I >= 8
+    asm.movz(0, 7)
+    asm.and_reg(0, 11, 0)
+    asm.cbnz(0, "_bad_input")  # I % 8 == 0
+    asm.cbz(12, "_bad_input")  # K >= 1
+    asm.cbz(14, "_bad_input")  # S >= 1
+    asm.cbz(15, "_bad_input")  # max_iters >= 1
+
+    # Validate tol is finite and >= 0.0
+    asm.ldr(0, 21, 64)  # raw bits of tol
+    asm.ubfx(1, 0, 52, 11)
+    asm.movz(2, 0x7FF)
+    asm.cmp(1, 2)
+    asm.b_cond("eq", "_bad_input")  # reject NaN or +-Inf
+    asm.fmov_d_x(0, 0)
+    asm.fcmp_d_zero(0)
+    asm.b_cond("mi", "_bad_input")  # reject tol < 0.0
+
+    # Overflow-checked validation of full input payload length against file_size (x22)
+    # x24 = running byte offset starting at 80
+    asm.movz(24, 80)
+
+    def _check_section(nbytes_into_x0, align_after: bool = True) -> None:
+        nbytes_into_x0()  # sets x0 = section byte length (overflow-checked)
+        asm.adds(24, 24, 0)
+        asm.b_cond("cs", "_bad_input")
+        asm.cmp(24, 22)
+        asm.b_cond("hi", "_bad_input")
+        if align_after:
+            asm.movz(0, 15)
+            asm.adds(24, 24, 0)
+            asm.b_cond("cs", "_bad_input")
+            asm.movn(0, 15)
+            asm.and_reg(24, 24, 0)
+            asm.cmp(24, 22)
+            asm.b_cond("hi", "_bad_input")
+
+    # 1. market_offsets: (T + 1) * 8
+    def _sz_offs() -> None:
+        asm.movz(0, 1)
+        asm.adds(0, 9, 0)
+        asm.b_cond("cs", "_bad_input")
+        asm.movz(1, 8)
+        asm.bl("_checked_mul")
+
+    _check_section(_sz_offs)
+
+    # 2..4. s_obs, log_s_obs, delta_init: N * 8 each
+    def _sz_n8() -> None:
+        asm.mov(0, 10)
+        asm.movz(1, 8)
+        asm.bl("_checked_mul")
+
+    _check_section(_sz_n8)
+    _check_section(_sz_n8)
+    _check_section(_sz_n8)
+
+    # 5. X2: N * K * 8
+    def _sz_x2() -> None:
+        asm.mov(0, 10)
+        asm.mov(1, 12)
+        asm.bl("_checked_mul")
+        asm.movz(1, 8)
+        asm.bl("_checked_mul")
+
+    _check_section(_sz_x2)
+
+    # 6. V: T * K * I * 8
+    def _sz_v() -> None:
+        asm.mov(0, 9)
+        asm.mov(1, 12)
+        asm.bl("_checked_mul")
+        asm.mov(1, 11)
+        asm.bl("_checked_mul")
+        asm.movz(1, 8)
+        asm.bl("_checked_mul")
+
+    _check_section(_sz_v)
+
+    # 7. W_agents: T * I * 8
+    def _sz_wag() -> None:
+        asm.mov(0, 9)
+        asm.mov(1, 11)
+        asm.bl("_checked_mul")
+        asm.movz(1, 8)
+        asm.bl("_checked_mul")
+
+    _check_section(_sz_wag)
+
+    # 8. M_iv: M * N * 8
+    def _sz_miv() -> None:
+        asm.mov(0, 13)
+        asm.mov(1, 10)
+        asm.bl("_checked_mul")
+        asm.movz(1, 8)
+        asm.bl("_checked_mul")
+
+    _check_section(_sz_miv)
+
+    # 9. W_gmm: M * M * 8
+    def _sz_wgmm() -> None:
+        asm.mov(0, 13)
+        asm.mov(1, 13)
+        asm.bl("_checked_mul")
+        asm.movz(1, 8)
+        asm.bl("_checked_mul")
+
+    _check_section(_sz_wgmm)
+
+    # 10. thetas: S * K * 8 (final section: no trailing align requirement past EOF)
+    def _sz_thetas() -> None:
+        asm.mov(0, 14)
+        asm.mov(1, 12)
+        asm.bl("_checked_mul")
+        asm.movz(1, 8)
+        asm.bl("_checked_mul")
+
+    _check_section(_sz_thetas, align_after=False)
+
+    # Validate market_offsets[0..T]: offset[0] == 0, strictly monotonic, offset[t+1] <= N, offset[T] == N
     asm.add_imm(0, 21, 80)  # market_offsets ptr
-    asm.movz(15, 0)  # J_max = 0
-    asm.mov(1, 9)  # loop count = T
-    asm.label("_jmax_loop")
     asm.ldr(2, 0, 0)
-    asm.ldr(3, 0, 8)
+    asm.cbnz(2, "_bad_input")  # market_offsets[0] must be 0
+    asm.movz(15, 0)  # J_max = 0
+    asm.mov(1, 9)  # loop count = T (>= 1)
+    asm.label("_jmax_loop")
+    asm.ldr(2, 0, 0)  # prev
+    asm.ldr(3, 0, 8)  # next
     asm.add_imm(0, 0, 8)
-    asm.sub(3, 3, 2)
+    asm.cmp(3, 2)
+    asm.b_cond("ls", "_bad_input")  # require strictly monotonic (J_t >= 1)
+    asm.cmp(3, 10)
+    asm.b_cond("hi", "_bad_input")  # require offset <= N
+    asm.sub(3, 3, 2)  # J_t
     asm.cmp(3, 15)
     asm.csel(15, 3, 15, "hi")
     asm.subs_imm(1, 1, 1)
     asm.b_cond("ne", "_jmax_loop")
-    asm.mov(23, 15)  # x23 = J_max
+    # Terminal offset check: [x0] now points at market_offsets[T]
+    asm.ldr(2, 0, 0)
+    asm.cmp(2, 10)
+    asm.b_cond("ne", "_bad_input")
+    asm.mov(23, 15)  # x23 = J_max (>= 1)
 
-    # Compute total arena size:
-    # ST_SIZE (512) + A(J_max*I*8 + 64) + 3*(I*8 + 64) + 6*((J_max+4)*8 + 64) + (N+4)*8 + 64
-    # + (M+8)*8 + 64 + (S + 2*N + S)*8 + 128 -> generous safe bound + 4096
-    asm.mul(0, 23, 11)  # J_max * I
-    asm.lsl_imm(0, 0, 3)  # * 8
-    asm.add_imm(0, 0, 4095)
-    asm.add_imm(0, 0, 4095)  # +8190 overhead for small vectors + state
-    asm.lsl_imm(1, 11, 5)  # 4 * I * 8
-    asm.add(0, 0, 1)
-    asm.lsl_imm(1, 23, 6)  # 8 * J_max * 8
-    asm.add(0, 0, 1)
-    asm.lsl_imm(1, 10, 5)  # 4 * N * 8 (delta_all + delta_out + shares_out)
-    asm.add(0, 0, 1)
-    asm.lsl_imm(1, 14, 4)  # 2 * S * 8 (Q_out + iters_out)
-    asm.add(0, 0, 1)
-    asm.lsl_imm(1, 13, 3)  # M * 8
-    asm.add(0, 0, 1)
+    # Overflow-checked arena size computation -> x25
+    # ST_SIZE (512) + A(J_max*I*8) + 3*(I*8) + 6*((J_max+4)*8) + (N+4)*8 + (M+8)*8 + (2*S+2*N)*8 + 8192
+    asm.movz(25, 8192)
+    asm.mov(0, 23)
+    asm.mov(1, 11)
+    asm.bl("_checked_mul")
+    asm.movz(1, 8)
+    asm.bl("_checked_mul")
+    asm.adds(25, 25, 0)
+    asm.b_cond("cs", "_bad_input")
+
+    # + 4 * I * 8
+    asm.mov(0, 11)
+    asm.movz(1, 32)
+    asm.bl("_checked_mul")
+    asm.adds(25, 25, 0)
+    asm.b_cond("cs", "_bad_input")
+
+    # + 8 * J_max * 8
+    asm.mov(0, 23)
+    asm.movz(1, 64)
+    asm.bl("_checked_mul")
+    asm.adds(25, 25, 0)
+    asm.b_cond("cs", "_bad_input")
+
+    # + 4 * N * 8 (delta_all + delta_out + shares_out)
+    asm.mov(0, 10)
+    asm.movz(1, 32)
+    asm.bl("_checked_mul")
+    asm.adds(25, 25, 0)
+    asm.b_cond("cs", "_bad_input")
+
+    # + 2 * S * 8 (Q_out + iters_out)
+    asm.mov(0, 14)
+    asm.movz(1, 16)
+    asm.bl("_checked_mul")
+    asm.adds(25, 25, 0)
+    asm.b_cond("cs", "_bad_input")
+
+    # + M * 8
+    asm.mov(0, 13)
+    asm.movz(1, 8)
+    asm.bl("_checked_mul")
+    asm.adds(25, 25, 0)
+    asm.b_cond("cs", "_bad_input")
 
     # SYS_mmap anonymous RW arena -> x28 = STATE base
-    asm.mov(1, 0)  # len
+    asm.mov(1, 25)  # len
     asm.movz(0, 0)  # addr = NULL
     asm.movz(2, PROT_READ | PROT_WRITE)
     asm.movz(3, MAP_PRIVATE | MAP_ANON)
@@ -887,6 +1126,10 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.svc(0x80)
     asm.b_cond("cc", "_arena_ok")
     emit_exit(asm, 6)
+
+    asm.label("_bad_input")
+    emit_exit(asm, 3)
+
     asm.label("_arena_ok")
     asm.mov(28, 0)  # x28 = STATE struct base!
 
@@ -902,32 +1145,25 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
         asm.ldr(0, 21, 8 + idx * 8)
         asm.str(0, 28, st_off)
 
-    # Parse 16-byte-aligned input section pointers into STATE
-    # Helper macro: x0 = running offset starting at 80
+    # Parse 16-byte-aligned input section pointers into STATE (already bounds-verified!)
     def _advance_in(store_st: int, count_fn) -> None:
         asm.add(1, 21, 0)
         asm.str(1, 28, store_st)
         count_fn()  # sets x2 = nbytes
         asm.add(0, 0, 2)
         asm.add_imm(0, 0, 15)
-        asm.movn(3, 15)  # ~15
+        asm.movn(3, 15)
         asm.and_reg(0, 0, 3)
 
     asm.movz(0, 80)
-    # market_offsets: (T + 1) * 8
     _advance_in(ST_OFFS, lambda: (asm.ldr(2, 28, ST_T), asm.add_imm(2, 2, 1), asm.lsl_imm(2, 2, 3)))
-    # s_obs: N * 8
     _advance_in(ST_SOBS, lambda: (asm.ldr(2, 28, ST_N), asm.lsl_imm(2, 2, 3)))
-    # log_s_obs: N * 8
     _advance_in(ST_LOGSOBS, lambda: (asm.ldr(2, 28, ST_N), asm.lsl_imm(2, 2, 3)))
-    # delta_init: N * 8
     _advance_in(ST_DINIT, lambda: (asm.ldr(2, 28, ST_N), asm.lsl_imm(2, 2, 3)))
-    # X2: N * K * 8
     _advance_in(
         ST_X2,
         lambda: (asm.ldr(2, 28, ST_N), asm.ldr(3, 28, ST_K), asm.mul(2, 2, 3), asm.lsl_imm(2, 2, 3)),
     )
-    # V: T * K * I * 8
     _advance_in(
         ST_V,
         lambda: (
@@ -939,50 +1175,41 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
             asm.lsl_imm(2, 2, 3),
         ),
     )
-    # W_agents: T * I * 8
     _advance_in(
         ST_WAG,
         lambda: (asm.ldr(2, 28, ST_T), asm.ldr(3, 28, ST_I), asm.mul(2, 2, 3), asm.lsl_imm(2, 2, 3)),
     )
-    # M_iv: M * N * 8
     _advance_in(
         ST_MIV,
         lambda: (asm.ldr(2, 28, ST_M), asm.ldr(3, 28, ST_N), asm.mul(2, 2, 3), asm.lsl_imm(2, 2, 3)),
     )
-    # W_gmm: M * M * 8
     _advance_in(
         ST_WGMM,
         lambda: (asm.ldr(2, 28, ST_M), asm.mul(2, 2, 2), asm.lsl_imm(2, 2, 3)),
     )
-    # thetas: S * K * 8
     asm.add(1, 21, 0)
     asm.str(1, 28, ST_THETAS)
 
     # Carve 64-byte-aligned scratch buffers from arena starting at x28 + ST_SIZE
-    asm.add_imm(0, 28, ST_SIZE)  # cursor
+    asm.add_imm(0, 28, ST_SIZE)
 
     def _carve(store_st: int, size_fn) -> None:
         asm.str(0, 28, store_st)
         size_fn()  # puts byte len in x2
         asm.add(0, 0, 2)
         asm.add_imm(0, 0, 63)
-        asm.movn(3, 63)  # ~63
+        asm.movn(3, 63)
         asm.and_reg(0, 0, 3)
 
-    # A: J_max * I * 8
     _carve(
         ST_A,
         lambda: (asm.ldr(2, 28, ST_JMAX), asm.ldr(3, 28, ST_I), asm.mul(2, 2, 3), asm.lsl_imm(2, 2, 3)),
     )
-    # c_col, b_vec, D_vec: I * 8 each
     for st_off in (ST_CCOL, ST_BVEC, ST_DVEC):
         _carve(st_off, lambda: (asm.ldr(2, 28, ST_I), asm.lsl_imm(2, 2, 3)))
-    # x_vec, d_cur, d1, d2, d_try, d_new: (J_max + 4) * 8 each
     for st_off in (ST_XVEC, ST_DCUR, ST_D1, ST_D2, ST_DTRY, ST_DNEW):
         _carve(st_off, lambda: (asm.ldr(2, 28, ST_JMAX), asm.add_imm(2, 2, 4), asm.lsl_imm(2, 2, 3)))
-    # delta_all: (N + 4) * 8
     _carve(ST_DALL, lambda: (asm.ldr(2, 28, ST_N), asm.add_imm(2, 2, 4), asm.lsl_imm(2, 2, 3)))
-    # g_vec: (M + 8) * 8
     _carve(ST_GVEC, lambda: (asm.ldr(2, 28, ST_M), asm.add_imm(2, 2, 8), asm.lsl_imm(2, 2, 3)))
 
     # Output buffer: Q_out[S], delta_out[N], shares_out[N], iters_out[S]
@@ -1007,6 +1234,7 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     # =====================================================================
     asm.movz(0, 0)
     asm.str(0, 28, ST_TOTEVALS)
+    asm.str(0, 28, ST_UNCONV)
     asm.isb()
     asm.mrs_cntvct(0)
     asm.str(0, 28, ST_TSTART)
@@ -1045,7 +1273,6 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.str(21, 28, ST_CUR_AOFF)
     asm.str(22, 28, ST_CUR_J)
 
-    # Precompute pointers for market t: w_t, log_s_t
     asm.ldr(0, 28, ST_I)  # I
     asm.mul(1, 20, 0)
     asm.ldr(2, 28, ST_WAG)
@@ -1060,7 +1287,6 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     # STEP 1: Precompute mu[j, i] in A, c_col[i] = max(0, max_j mu),
     #         b_vec[i] = exp(-c_col[i]), A[j, i] = exp(mu[j, i] - c_col[i])
     # -----------------------------------------------------------------
-    # Zero c_col[0..I-1] (8 doubles per iter)
     asm.ldr(0, 28, ST_CCOL)
     asm.ldr(1, 28, ST_I)
     asm.lsr_imm(1, 1, 3)
@@ -1071,32 +1297,27 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.subs_imm(1, 1, 1)
     asm.b_cond("ne", "_zero_ccol")
 
-    # x23 = theta ptr = thetas + s * K * 8
     asm.ldr(0, 28, ST_CUR_S)
     asm.ldr(1, 28, ST_K)  # K
     asm.mul(2, 0, 1)
     asm.ldr(23, 28, ST_THETAS)
     asm.add(23, 23, 2, shift_lsl=3)
 
-    # x24 = X2_t = X2 + a * K * 8
     asm.mul(2, 21, 1)
     asm.ldr(24, 28, ST_X2)
     asm.add(24, 24, 2, shift_lsl=3)
 
-    # x25 = V_t = V + t * K * I * 8
     asm.ldr(3, 28, ST_I)  # I
     asm.mul(2, 20, 1)  # t * K
     asm.mul(2, 2, 3)  # t * K * I
     asm.ldr(25, 28, ST_V)
     asm.add(25, 25, 2, shift_lsl=3)
 
-    # x26 = A_row = A; x27 = j counter = J
     asm.ldr(26, 28, ST_A)
     asm.mov(27, 22)  # J
-    asm.lsl_imm(15, 3, 3)  # x15 = I * 8 bytes (V row stride and A row stride)
+    asm.lsl_imm(15, 3, 3)  # x15 = I * 8 bytes
 
     asm.label("_mu_j_loop")
-    # First term k = 0: c0 = theta[0] * X2j[0]; Aj[i] = c0 * V0[i]
     asm.ldr_d(0, 23, 0)
     asm.ldr_d(1, 24, 0)
     asm.fmul_d(16, 0, 1)
@@ -1118,15 +1339,14 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.subs_imm(6, 6, 1)
     asm.b_cond("ne", "_mu_k0_loop")
 
-    # Remaining terms k = 1 .. K - 1
     asm.movz(7, 1)  # k = 1
     asm.ldr(8, 28, ST_K)
-    asm.add(9, 25, 15)  # ptr_Vk = V_t + 1 * I * 8
+    asm.add(9, 25, 15)  # ptr_Vk
     asm.label("_mu_k_loop")
     asm.cmp(7, 8)
     asm.b_cond("hs", "_mu_k_done")
-    asm.ldr_d_reg_lsl3(0, 23, 7)  # theta[k]
-    asm.ldr_d_reg_lsl3(1, 24, 7)  # X2j[k]
+    asm.ldr_d_reg_lsl3(0, 23, 7)
+    asm.ldr_d_reg_lsl3(1, 24, 7)
     asm.fmul_d(16, 0, 1)
     asm.fcmp_d_zero(16)
     asm.b_cond("eq", "_mu_k_next")
@@ -1156,9 +1376,9 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.b("_mu_k_loop")
 
     asm.label("_mu_k_done")
-    # Update c_col[i] = max(c_col[i], Aj[i]) (8 doubles per iter)
-    asm.mov(4, 26)  # ptr_Aj
-    asm.ldr(5, 28, ST_CCOL)  # ptr_ccol
+    # Update c_col[i] = fmax(c_col[i], Aj[i]) (NaN-propagating `fmax.2d`!)
+    asm.mov(4, 26)
+    asm.ldr(5, 28, ST_CCOL)
     asm.ldr(6, 28, ST_I)
     asm.lsr_imm(6, 6, 3)
     asm.label("_mu_cmax_loop")
@@ -1166,26 +1386,25 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldp_q_post(2, 3, 4, 32)
     asm.ldp_q(4, 5, 5, 0)
     asm.ldp_q(6, 7, 5, 32)
-    asm.fmaxnm_2d(4, 4, 0)
-    asm.fmaxnm_2d(5, 5, 1)
-    asm.fmaxnm_2d(6, 6, 2)
-    asm.fmaxnm_2d(7, 7, 3)
+    asm.fmax_2d(4, 4, 0)
+    asm.fmax_2d(5, 5, 1)
+    asm.fmax_2d(6, 6, 2)
+    asm.fmax_2d(7, 7, 3)
     asm.stp_q_post(4, 5, 5, 32)
     asm.stp_q_post(6, 7, 5, 32)
     asm.subs_imm(6, 6, 1)
     asm.b_cond("ne", "_mu_cmax_loop")
 
-    # Next product j
     asm.ldr(8, 28, ST_K)
-    asm.add(24, 24, 8, shift_lsl=3)  # X2j += K * 8
-    asm.add(26, 26, 15)  # Aj += I * 8
+    asm.add(24, 24, 8, shift_lsl=3)
+    asm.add(26, 26, 15)
     asm.subs_imm(27, 27, 1)
     asm.b_cond("ne", "_mu_j_loop")
 
     # Preload exp constants into v14..v31 ONCE for BOTH b_vec and A!
     _load_exp_const_regs(asm)
 
-    # b_vec[i] = exp(-c_col[i]) (4 doubles per iter via _emit_inline_exp_4d)
+    # b_vec[i] = exp(-c_col[i])
     asm.ldr(10, 28, ST_CCOL)
     asm.ldr(11, 28, ST_BVEC)
     asm.ldr(12, 28, ST_I)
@@ -1199,7 +1418,7 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.subs_imm(12, 12, 1)
     asm.b_cond("ne", "_exp_b_loop")
 
-    # A[j, i] = exp(A[j, i] - c_col[i]) (4 doubles per iter via _emit_inline_exp_4d!)
+    # A[j, i] = exp(A[j, i] - c_col[i])
     asm.ldr(11, 28, ST_A)
     asm.mov(13, 22)  # J
     asm.label("_exp_A_j_loop")
@@ -1219,9 +1438,8 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.b_cond("ne", "_exp_A_j_loop")
 
     # -----------------------------------------------------------------
-    # STEP 2: Varadhan-Roland (2008) SQUAREM-3 Contraction Loop
+    # STEP 2: NaN-Safe Varadhan-Roland (2008) SQUAREM-3 Contraction Loop
     # -----------------------------------------------------------------
-    # d_cur = delta_init[a .. a+J]
     asm.ldr(0, 28, ST_DCUR)
     asm.ldr(1, 28, ST_DINIT)
     asm.add(1, 1, 21, shift_lsl=3)
@@ -1231,22 +1449,22 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.movz(0, 0)
     asm.str(0, 28, ST_CUR_MEVALS)
     asm.ldr(23, 28, ST_MAX_ITERS)  # x23 = remaining SQUAREM iters
-    asm.ldr_d(8, 28, ST_TOL)  # d8 = tol (preserved across _blp_contract!)
+    asm.ldr_d(8, 28, ST_TOL)  # d8 = tol (finite, >= 0)
 
     asm.label("_sq_loop")
-    asm.cbz(23, "_sq_done")
+    asm.cbz(23, "_sq_unconverged")
 
     # d1 = F(d_cur)
     asm.ldr(0, 28, ST_DCUR)
     asm.ldr(1, 28, ST_D1)
     asm.movz(2, 0)
-    asm.bl("_blp_contract")  # d0 = diff1
+    asm.bl("_blp_contract")  # d0 = diff1 (NaN if any non-finite)
     asm.ldr(1, 28, ST_CUR_MEVALS)
     asm.add_imm(1, 1, 1)
     asm.str(1, 28, ST_CUR_MEVALS)
+    # ARM64 IEEE FCMP: HI = (> tol OR NaN); only finite <= tol falls through!
     asm.fcmp_d(0, 8)
-    asm.b_cond("gt", "_sq_step2")
-    # Converged on d1: d_cur = d1; break
+    asm.b_cond("hi", "_sq_step2")
     asm.ldr(0, 28, ST_DCUR)
     asm.ldr(1, 28, ST_D1)
     asm.mov(2, 22)
@@ -1263,8 +1481,7 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.add_imm(1, 1, 1)
     asm.str(1, 28, ST_CUR_MEVALS)
     asm.fcmp_d(0, 8)
-    asm.b_cond("gt", "_sq_accel")
-    # Converged on d2: d_cur = d2; break
+    asm.b_cond("hi", "_sq_accel")
     asm.ldr(0, 28, ST_DCUR)
     asm.ldr(1, 28, ST_D2)
     asm.mov(2, 22)
@@ -1276,17 +1493,17 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(0, 28, ST_DCUR)
     asm.ldr(1, 28, ST_D1)
     asm.ldr(2, 28, ST_D2)
-    asm.eor_v16b(16, 16, 16)  # rr_v
-    asm.eor_v16b(17, 17, 17)  # vv_v
+    asm.eor_v16b(16, 16, 16)
+    asm.eor_v16b(17, 17, 17)
     asm.lsr_imm(3, 22, 1)  # J // 2
     asm.cbz(3, "_sq_norm_tail")
     asm.label("_sq_norm_loop")
-    asm.ldr_q_post(0, 0, 16)  # d_cur
-    asm.ldr_q_post(1, 1, 16)  # d1
-    asm.ldr_q_post(2, 2, 16)  # d2
-    asm.fsub_2d(3, 1, 0)  # r = d1 - d_cur
-    asm.fsub_2d(4, 2, 1)  # d2 - d1
-    asm.fsub_2d(4, 4, 3)  # v = (d2 - d1) - r
+    asm.ldr_q_post(0, 0, 16)
+    asm.ldr_q_post(1, 1, 16)
+    asm.ldr_q_post(2, 2, 16)
+    asm.fsub_2d(3, 1, 0)
+    asm.fsub_2d(4, 2, 1)
+    asm.fsub_2d(4, 4, 3)
     asm.fmla_2d(16, 3, 3)
     asm.fmla_2d(17, 4, 4)
     asm.subs_imm(3, 3, 1)
@@ -1306,21 +1523,24 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.fmadd_d(17, 4, 4, 17)
 
     asm.label("_sq_norm_done")
-    # If vv <= 1e-30: fallback d_cur = d2
+    # If rr is NaN or vv <= 1e-30 (or NaN): fallback d_cur = d2
+    asm.fcmp_d(16, 16)
+    asm.b_cond("vs", "_sq_fallback_d2")
     asm.ldr_d_lit(0, "k_vv_min")
     asm.fcmp_d(17, 0)
-    asm.b_cond("le", "_sq_fallback_d2")
+    asm.b_cond("le", "_sq_fallback_d2")  # LE holds for <= 1e-30 AND Unordered (NaN)
 
-    # alpha = -sqrt(rr / vv), clamped to [-64.0, -1.0]
+    # alpha = -sqrt(rr / vv), clamped to [-64.0, -1.0] (NaN-checked)
     asm.fdiv_d(0, 16, 17)
     asm.fsqrt_d(0, 0)
     asm.fneg_d(0, 0)
+    asm.fcmp_d(0, 0)
+    asm.b_cond("vs", "_sq_fallback_d2")
     asm.ldr_d_lit(1, "k_neg1")
     asm.ldr_d_lit(2, "k_neg64")
-    asm.fminnm_d(0, 0, 1)
-    asm.fmaxnm_d(0, 0, 2)
+    asm.fmin_d(0, 0, 1)
+    asm.fmax_d(0, 0, 2)
 
-    # m2a = -2.0 * alpha; a2 = alpha * alpha
     asm.ldr_d_lit(1, "k_neg2")
     asm.fmul_d(16, 0, 1)  # m2a
     asm.fmul_d(17, 0, 0)  # a2
@@ -1333,14 +1553,14 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(2, 28, ST_D2)
     asm.ldr(4, 28, ST_DTRY)
     asm.add_imm(3, 22, 1)
-    asm.lsr_imm(3, 3, 1)  # (J + 1) // 2 (buffers padded +4)
+    asm.lsr_imm(3, 3, 1)
     asm.label("_sq_try_loop")
-    asm.ldr_q_post(0, 0, 16)  # d_cur
-    asm.ldr_q_post(1, 1, 16)  # d1
-    asm.ldr_q_post(2, 2, 16)  # d2
-    asm.fsub_2d(3, 1, 0)  # r
+    asm.ldr_q_post(0, 0, 16)
+    asm.ldr_q_post(1, 1, 16)
+    asm.ldr_q_post(2, 2, 16)
+    asm.fsub_2d(3, 1, 0)
     asm.fsub_2d(4, 2, 1)
-    asm.fsub_2d(4, 4, 3)  # v
+    asm.fsub_2d(4, 4, 3)
     asm.fmla_2d(0, 3, 16)
     asm.fmla_2d(0, 4, 17)
     asm.str_q_post(0, 4, 16)
@@ -1357,7 +1577,13 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.add_imm(1, 1, 1)
     asm.str(1, 28, ST_CUR_MEVALS)
 
-    # Safeguard: check all |d_new[j]| < 100.0 (NaN fails fcmp lt!)
+    # Safeguard: require finite diff_new AND all |d_new[j]| < 100.0 (NaN fails!)
+    asm.fmov_x_d(0, 9)
+    asm.ubfx(0, 0, 52, 11)
+    asm.movz(1, 0x7FF)
+    asm.cmp(0, 1)
+    asm.b_cond("eq", "_sq_fallback_d2")
+
     asm.ldr(0, 28, ST_DNEW)
     asm.mov(1, 22)
     asm.ldr_d_lit(2, "k_bound100")
@@ -1365,8 +1591,7 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_d_post(3, 0, 8)
     asm.fabs_d(3, 3)
     asm.fcmp_d(3, 2)
-    # In ARM64 IEEE FCMP, C=1 (HS) holds for >= 100.0 AND for Unordered (NaN)
-    asm.b_cond("hs", "_sq_fallback_d2")
+    asm.b_cond("hs", "_sq_fallback_d2")  # HS = >= 100.0 OR Unordered (NaN)
     asm.subs_imm(1, 1, 1)
     asm.b_cond("ne", "_sq_chk_loop")
 
@@ -1375,9 +1600,9 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(1, 28, ST_DNEW)
     asm.mov(2, 22)
     asm.bl("_copy_f64")
-    # If diff_new <= tol: break
+    # LS = ordered <= tol (false on > tol AND false on NaN!)
     asm.fcmp_d(9, 8)
-    asm.b_cond("le", "_sq_done")
+    asm.b_cond("ls", "_sq_done")
     asm.subs_imm(23, 23, 1)
     asm.b("_sq_loop")
 
@@ -1389,8 +1614,12 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.subs_imm(23, 23, 1)
     asm.b("_sq_loop")
 
+    asm.label("_sq_unconverged")
+    asm.ldr(0, 28, ST_UNCONV)
+    asm.add_imm(0, 0, 1)
+    asm.str(0, 28, ST_UNCONV)
+
     asm.label("_sq_done")
-    # Copy d_cur -> delta_all[a..a+J]
     asm.ldr(0, 28, ST_DALL)
     asm.add(0, 0, 21, shift_lsl=3)
     asm.ldr(1, 28, ST_DCUR)
@@ -1413,7 +1642,6 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.bl("_blp_contract")
 
     asm.label("_market_next")
-    # s_evals += m_evals
     asm.ldr(0, 28, ST_CUR_SEVALS)
     asm.ldr(1, 28, ST_CUR_MEVALS)
     asm.add(0, 0, 1)
@@ -1431,7 +1659,6 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(20, 28, ST_M)  # x20 = M
     asm.cbz(20, "_gmm_store")
 
-    # g[m] = sum_{j=0..N-1} M_iv[m, j] * delta_all[j] (NEON 2-wide + odd tail)
     asm.ldr(21, 28, ST_N)  # N
     asm.ldr(22, 28, ST_MIV)  # M_iv row ptr
     asm.ldr(23, 28, ST_DALL)  # delta_all
@@ -1470,19 +1697,18 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
 
     asm.label("_gmm_g_store")
     asm.str_d_reg_lsl3(0, 24, 25)
-    asm.add(22, 22, 21, shift_lsl=3)  # next row of M_iv
+    asm.add(22, 22, 21, shift_lsl=3)
     asm.add_imm(25, 25, 1)
     asm.b("_gmm_g_loop")
 
-    # Q = sum_{m1, m2} g[m1] * W_gmm[m1, m2] * g[m2]
     asm.label("_gmm_quad")
     asm.ldr(22, 28, ST_WGMM)
-    asm.movz(25, 0)  # m1 = 0
+    asm.movz(25, 0)
     asm.label("_gmm_q_m1")
     asm.cmp(25, 20)
     asm.b_cond("hs", "_gmm_store")
     asm.ldr_d_lit(0, "k_zero")
-    asm.movz(26, 0)  # m2 = 0
+    asm.movz(26, 0)
     asm.label("_gmm_q_m2")
     asm.cmp(26, 20)
     asm.b_cond("hs", "_gmm_q_m1_end")
@@ -1523,27 +1749,26 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.mrs_cntfrq(1)
     asm.str(1, 28, ST_FREQ)
 
-    # Write out_buf to argv[2]
     asm.ldr(0, 28, ST_ARGV2)
     asm.ldr(1, 28, ST_OUTBUF)
     asm.ldr(2, 28, ST_OUTBYTES)
     asm.bl("_write_file")
 
-    # Compute Q_min -> d8, max_share_err -> d9
+    # Compute Q_min -> d8, max_share_err -> d9 (NaN-propagating `fmin` / `fmax`!)
     asm.ldr(0, 28, ST_QOUT)
-    asm.ldr_d(8, 0, 0)  # Q_min = Q_out[0]
+    asm.ldr_d(8, 0, 0)
     asm.ldr(1, 28, ST_S)
     asm.movz(2, 1)
     asm.label("_qmin_loop")
     asm.cmp(2, 1)
     asm.b_cond("hs", "_qmin_done")
     asm.ldr_d_reg_lsl3(3, 0, 2)
-    asm.fminnm_d(8, 8, 3)
+    asm.fmin_d(8, 8, 3)
     asm.add_imm(2, 2, 1)
     asm.b("_qmin_loop")
     asm.label("_qmin_done")
 
-    asm.ldr_d_lit(9, "k_zero")  # max_share_err = 0.0
+    asm.ldr_d_lit(9, "k_zero")
     asm.ldr(0, 28, ST_SHOUT)
     asm.ldr(1, 28, ST_SOBS)
     asm.ldr(2, 28, ST_N)
@@ -1552,12 +1777,12 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_d_post(4, 1, 8)
     asm.fsub_d(3, 3, 4)
     asm.fabs_d(3, 3)
-    asm.fmaxnm_d(9, 9, 3)
+    asm.fmax_d(9, 9, 3)
     asm.subs_imm(2, 2, 1)
     asm.b_cond("ne", "_sherr_loop")
 
     # =====================================================================
-    # PRINT 17-DIGIT FP64 SUMMARY + MONOTONIC HARDWARE TIMING TO STDOUT
+    # PRINT 17-DIGIT FP64 SUMMARY + CONVERGENCE STATUS + TIMING TO STDOUT
     # =====================================================================
     emit_write_literal(asm, "s_hdr", b"engine=arm64_neon\nS=")
     asm.ldr(0, 28, ST_S)
@@ -1601,10 +1826,20 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(0, 28, ST_TOTEVALS)
     asm.bl("_print_u64")
 
+    emit_write_literal(asm, "s_unconv", b"\nunconverged_markets=")
+    asm.ldr(0, 28, ST_UNCONV)
+    asm.bl("_print_u64")
+
+    emit_write_literal(asm, "s_conv", b"\nconverged=")
+    asm.ldr(1, 28, ST_UNCONV)
+    asm.cmp_imm(1, 0)
+    asm.cset(0, "eq")
+    asm.bl("_print_u64")
+
     emit_write_literal(asm, "s_tk", b"\ncompute_ticks=")
     asm.ldr(0, 28, ST_TEND)
     asm.ldr(1, 28, ST_TSTART)
-    asm.sub(19, 0, 1)  # ticks in x19
+    asm.sub(19, 0, 1)
     asm.mov(0, 19)
     asm.bl("_print_u64")
 
@@ -1627,6 +1862,7 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     # =====================================================================
     # SUBROUTINES
     # =====================================================================
+    _emit_checked_mul_subroutine(asm)
     _emit_log_d_subroutine(asm)
     _emit_contract_step_subroutine(asm)
     _emit_memcpy_f64_subroutine(asm)

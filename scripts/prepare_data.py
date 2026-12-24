@@ -1,8 +1,21 @@
 """Prepare aligned binary inputs (`BLP1`) from the canonical BLP (1995) US Automobile CSVs.
 
 Generates:
-  - data/blp1995_single.bin   (S=1, canonical BLP 1995 published nonlinear parameter vector)
-  - data/blp1995_sweep64.bin  (S=64, multi-sigma GMM objective sweep around BLP 1995)
+  - data/blp1995_single.bin   (S=1, canonical BLP 1995 / PyBLP tutorial nonlinear vector)
+  - data/blp1995_sweep64.bin  (S=64, 64 strictly distinct multi-sigma GMM sweep candidates)
+
+Matches the official PyBLP BLP (1995) automobile tutorial demand specification exactly:
+  - X1 (linear, K1=5):    1 + hpwt + air + mpd + space
+  - X2 (nonlinear, K2=6): 1 + prices + hpwt + air + mpd + space
+  - sigma (diag, 5 active random coefficients; sigma_price = 0 fixed):
+      [3.612, 0.0, 4.628, 1.818, 1.050, 2.056] paired with [nodes0, 0, nodes1, nodes2, nodes3, nodes4]
+  - pi (demographic interaction):
+      pi_{price, 1/income} = -43.501 paired with prices * (1 / income)
+
+In compact K=6 representation (zero-column eliminated without changing mu identically):
+  - X2_compact = [1, hpwt, air, mpd, space, prices]
+  - V_compact  = [nodes0, nodes1, nodes2, nodes3, nodes4, 1 / income]
+  - theta      = [sigma_const, sigma_hpwt, sigma_air, sigma_mpd, sigma_space, pi_{price, 1/income}]
 
 All numbers derive strictly from primary-source `data/blp_products.csv` and `data/blp_agents.csv`.
 """
@@ -19,9 +32,11 @@ import pandas as pd
 
 MAGIC = 0x0035393931504C42  # "BLP1995\0" little-endian
 
-# Canonical BLP (1995) demand-only nonlinear parameters (PyBLP tutorial / Table IV):
-# [sigma_const, sigma_price, sigma_hpwt, sigma_air, sigma_mpd, pi_{price, 1/income}]
-THETA_PUBLISHED = np.array([3.612, 0.0, 4.628, 1.818, 1.050, -43.501], dtype=np.float64)
+# Official PyBLP BLP (1995) demand-side starting nonlinear parameter vector:
+# [sigma_const, sigma_hpwt, sigma_air, sigma_mpd, sigma_space, pi_{price, 1/income}]
+# Equivalent in PyBLP to sigma = diag([3.612, 0.0, 4.628, 1.818, 1.050, 2.056])
+# and pi = [[0], [-43.501], [0], [0], [0], [0]] on X2 = 1 + prices + hpwt + air + mpd + space.
+THETA_PUBLISHED = np.array([3.612, 4.628, 1.818, 1.050, 2.056, -43.501], dtype=np.float64)
 
 
 def _pad16(buf: bytearray) -> None:
@@ -31,48 +46,65 @@ def _pad16(buf: bytearray) -> None:
 
 
 def build_candidate_grid_64() -> np.ndarray:
-    """Deterministic 64-point multi-sigma GMM sweep anchored at THETA_PUBLISHED (index 0).
+    """Deterministic 64-point strictly-distinct multi-sigma GMM sweep anchored at THETA_PUBLISHED.
 
-    Includes:
-      - Index 0: exact canonical BLP (1995) published parameter vector
-      - Indices 1..63: deterministic Halton-style / structured perturbations spanning
-        sigma_const, sigma_price, sigma_hpwt, sigma_air, sigma_mpd, and pi_{p/y}
-        to benchmark the exact BLP GMM outer-loop inner contraction bottleneck.
+    Layout:
+      - Index 0:     exact canonical BLP (1995) published parameter vector
+      - Indices 1..7: multi-coefficient representative perturbations varying ALL 6 parameters
+                      (const, hpwt, air, mpd, space, and price/income) so the 8-candidate
+                      PyBLP oracle check exercises every active nonlinear dimension
+      - Indices 8..23:  1D profile along pi_{price, 1/income} in [-55.0, -30.0]
+      - Indices 24..39: 1D profile along sigma_const in [1.0, 5.5]
+      - Indices 40..51: 2D grid of (sigma_hpwt, sigma_space)
+      - Indices 52..63: deterministic 6D perturbations across all 6 parameters
     """
     thetas = np.zeros((64, 6), dtype=np.float64)
     thetas[0] = THETA_PUBLISHED
 
-    # 1..16: 1D profile sweep along pi_{price, 1/income} around -43.501
+    # 1..7: diverse perturbations exercising all 6 nonlinear parameters
+    diverse = [
+        [3.612, 4.628, 1.818, 1.050, 2.056, -48.000],  # pi_{p/y}
+        [2.400, 4.628, 1.818, 1.050, 2.056, -43.501],  # sigma_const
+        [3.612, 3.200, 1.818, 1.050, 2.056, -43.501],  # sigma_hpwt
+        [3.612, 4.628, 2.650, 1.050, 2.056, -43.501],  # sigma_air
+        [3.612, 4.628, 1.818, 1.750, 2.056, -43.501],  # sigma_mpd
+        [3.612, 4.628, 1.818, 1.050, 3.100, -43.501],  # sigma_space
+        [2.950, 5.150, 1.350, 0.800, 2.550, -39.250],  # joint 6D perturbation
+    ]
+    for idx, vec in enumerate(diverse, start=1):
+        thetas[idx] = np.array(vec, dtype=np.float64)
+
+    # 8..23: 1D profile along pi_{price, 1/income} around -43.501 (16 distinct values)
     pi_vals = np.linspace(-55.0, -30.0, 16)
-    for idx, pv in enumerate(pi_vals, start=1):
+    for idx, pv in enumerate(pi_vals, start=8):
         thetas[idx] = THETA_PUBLISHED.copy()
         thetas[idx, 5] = pv
 
-    # 17..32: 1D profile sweep along sigma_const around 3.612
+    # 24..39: 1D profile along sigma_const around 3.612 (16 distinct values)
     sc_vals = np.linspace(1.0, 5.5, 16)
-    for idx, sv in enumerate(sc_vals, start=17):
+    for idx, sv in enumerate(sc_vals, start=24):
         thetas[idx] = THETA_PUBLISHED.copy()
         thetas[idx, 0] = sv
 
-    # 33..48: Joint 2D grid of (sigma_price, sigma_hpwt)
-    sp_grid = [0.0, 0.25, 0.50, 0.75]
-    sh_grid = [2.5, 3.8, 4.628, 5.8]
-    k = 33
-    for sp in sp_grid:
-        for sh in sh_grid:
+    # 40..51: Joint 2D grid of (sigma_hpwt, sigma_space) (3 x 4 = 12 distinct values, none equal to anchor)
+    sh_grid = [2.5, 4.1, 5.8]
+    ss_grid = [0.8, 1.5, 2.7, 3.4]
+    k = 40
+    for sh in sh_grid:
+        for ss in ss_grid:
             thetas[k] = THETA_PUBLISHED.copy()
-            thetas[k, 1] = sp
-            thetas[k, 2] = sh
+            thetas[k, 1] = sh
+            thetas[k, 4] = ss
             k += 1
 
-    # 49..63: Deterministic multi-dimensional perturbations across all 6 parameters
+    # 52..63: Deterministic multi-dimensional perturbations across all 6 parameters
     rng = np.random.default_rng(1995)
-    for idx in range(49, 64):
+    for idx in range(52, 64):
         scale = rng.uniform(0.65, 1.35, size=6)
-        cand = THETA_PUBLISHED * scale
-        cand[1] = rng.uniform(0.0, 0.8)  # nonzero sigma_price
-        thetas[idx] = cand
+        thetas[idx] = THETA_PUBLISHED * scale
 
+    n_unique = len(np.unique(thetas, axis=0))
+    assert n_unique == 64, f"Expected 64 distinct candidates, got {n_unique}"
     return thetas
 
 
@@ -113,19 +145,21 @@ def load_blp1995_arrays(data_dir: pathlib.Path) -> dict[str, np.ndarray | int]:
         s0 = 1.0 - float(np.sum(s_obs[a:b]))
         delta_init[a:b] = log_s_obs[a:b] - np.log(s0)
 
-    # X2 (N, 6): [1, prices, hpwt, air, mpd, prices]
+    # X2_compact (N, 6): [1, hpwt, air, mpd, space, prices]
+    # Matches PyBLP X2 = 1 + prices + hpwt + air + mpd + space with sigma_price = 0 fixed
     X2 = np.column_stack(
         [
             np.ones(N, dtype=np.float64),
-            prod_df["prices"].to_numpy(dtype=np.float64),
             prod_df["hpwt"].to_numpy(dtype=np.float64),
             prod_df["air"].to_numpy(dtype=np.float64),
             prod_df["mpd"].to_numpy(dtype=np.float64),
+            prod_df["space"].to_numpy(dtype=np.float64),
             prod_df["prices"].to_numpy(dtype=np.float64),
         ]
     )
 
     # V (T, K, I): agent draws laid out with I contiguous for 128-bit NEON FMLA
+    # nodes0..nodes4 pair with [1, hpwt, air, mpd, space]; 1/income pairs with prices.
     V = np.empty((T, K, I), dtype=np.float64)
     W_agents = np.empty((T, I), dtype=np.float64)
     for t, am in enumerate(agent_frames):
