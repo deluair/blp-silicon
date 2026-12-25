@@ -755,6 +755,10 @@ class Arm64Asm:
         defgh = imm8 & 0x1F
         self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_reg(vd))
 
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (zero-cycle rename idiom for 128-bit NEON zeroing on Apple Silicon)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
+
     def dup_v8h_gp(self, vd: int, rn: int) -> None:
         """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""
         self.emit(0x4E020C00 | (_check_reg(rn) << 5) | _check_reg(vd))

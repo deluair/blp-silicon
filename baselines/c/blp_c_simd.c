@@ -78,7 +78,7 @@ typedef struct {
 } BlpHeader;
 
 /* Inline 2-wide NEON FP64 Cody-Waite + degree-12 Horner exp (matches dist/blp_arm64) */
-static inline float64x2_t neon_exp_f64x2(float64x2_t x) {
+static inline __attribute__((always_inline)) float64x2_t neon_exp_f64x2(float64x2_t x) {
     const float64x2_t lo = vdupq_n_f64(-708.0);
     const float64x2_t hi = vdupq_n_f64(709.0);
     const float64x2_t inv_ln2 = vdupq_n_f64(1.44269504088896340736);

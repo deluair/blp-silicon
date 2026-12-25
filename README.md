@@ -97,7 +97,7 @@ Verified by [`tests/test_parity.py`](tests/test_parity.py) against live `PyBLP 1
 
 ## Verified ARM64 + NEON Disassembly (`otool -tvj dist/blp_arm64`)
 
-Binary hygiene summary: **16,630 bytes** total (`7,712` B `__TEXT.__text` = **1,928 instructions**; `715` B `__TEXT.__const`), **445 128-bit NEON / `Q` instructions** (`114` `fmla.2d`, `78` `mov.16b`, `44` `ldp q`, `42` `ldr q`, `20` `fmul.2d`, `18` `stp q`, `17` `eor.16b`, `14` `dup.2d`, `12` `fmls.2d`, `10` `fmax.2d`, `9` `fsub.2d`, `8` `fadd.2d`, `8` `faddp.2d`, `6` each of `fcmgt.2d`/`fmin.2d`/`frintn.2d`/`fcvtns.2d`/`add.2d`/`shl.2d`/`bic.16b`, `4` `fdiv.2d`, `3` `str q`, `2` `fneg.2d`), `nm -u` empty, `codesign -vvv` valid, full-binary reg-31 audit clean (zero `mov x*, xzr`).
+Binary hygiene summary: **16,630 bytes** total (`7,712` B `__TEXT.__text` = **1,928 instructions**; `715` B `__TEXT.__const`), **445 128-bit NEON / `Q` instructions** (`114` `fmla.2d`, `78` `mov.16b`, `44` `ldp q`, `42` `ldr q`, `20` `fmul.2d`, `18` `stp q`, `17` `movi.2d`, `14` `dup.2d`, `12` `fmls.2d`, `10` `fmax.2d`, `9` `fsub.2d`, `8` `fadd.2d`, `8` `faddp.2d`, `6` each of `fcmgt.2d`/`fmin.2d`/`frintn.2d`/`fcvtns.2d`/`add.2d`/`shl.2d`/`bic.16b`, `4` `fdiv.2d`, `3` `str q`, `2` `fneg.2d`), `nm -u` empty, `codesign -vvv` valid, full-binary reg-31 audit clean (zero `mov x*, xzr`).
 
 | Address | Hex Word | ARM64 / NEON Instruction | Kernel Role |
 | :--- | :--- | :--- | :--- |
@@ -165,6 +165,21 @@ uv run --python 3.12 --with numpy --with matplotlib python scripts/make_chart.py
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
+
+### Complete 66/66 Apple M5 Max Census Receipt (Dec 25, 2026)
+
+Live symmetric audit and interleaved median benchmark on **Apple M5 Max** (`Apple clang 21.0.0`, strict IEEE-754 `-O3 -mcpu=native`, internal `CNTVCT_EL0 @ 24 MHz`, `scripts/verify.sh` 6/6 PASS):
+
+| Field | Value |
+| :--- | :--- |
+| **`arm64_ms`** | **`3.6017 ms`** (`S=1`, 31 interleaved trials, IQR `[3.5851, 3.6249] ms`, 873 evals) · **`236.5910 ms`** (`S=64`, 15 interleaved trials, IQR `[236.2634, 236.8820] ms`, 58,994 evals) |
+| **`fair_c_ms`** | **`3.6429 ms`** (`S=1`, IQR `[3.6109, 3.6769] ms`, 873 evals) · **`238.3350 ms`** (`S=64`, IQR `[237.2025, 238.7425] ms`, 58,992 evals) |
+| **`live_ratio`** (`fair_c_ms / arm64_ms`) | **`1.011×`** (`1.0114×` on `S=1`) · **`1.007×`** (`1.0074×` on `S=64`) |
+| **`prior_ratio`** | `1.020×` (`3.91 / 3.83 ms` on `S=1`, Apple M5) · `1.017×` (`257.59 / 253.32 ms` on `S=64`) |
+| **`handicap_fixed`** | **Symmetric:** (a) ARM64 (`silicon/build_blp.py`): replaced all `17× eor.16b v,v,v` non-zeroing stalls (8 in hot `_cs_phi_4row_loop`) with zero-cycle `movi.2d v, #0` (`-1.6%` `S=1`, `-1.85%` `S=64`); (b) NEON-C (`baselines/c/blp_c_simd.c`): added `__attribute__((always_inline))` on `neon_exp_f64x2` to eliminate 14.2M out-of-line `bl _neon_exp_f64x2` calls and constant reloads in `main()`'s `A`-matrix `exp` loop (`-2.6%` `S=1`, `-3.2%` `S=64`) |
+| **`c_ffast_math_check`** | **CLEAN** — `clang -O3 -mcpu=native -Wall -Wextra -Werror -lm`, `restrict` on all `blp_contract_step_simd` pointers, zero `-ffast-math`/`-Ofast`/unsafe-math flags across repo |
+| **`fp64_parity`** | **Class A PASS** (`max \|delta_arm64 - delta_fair_c\| = 4.00e-15`, `S=1 max \|dQ\| = 2.27e-13`, `S=64 max \|dQ\| = 9.47e-11`, `max \|s_hat - s_obs\| = 3.30e-16`, `unconverged_markets = 0`; 8-cand `PyBLP 1.3.0` `max \|d_delta\| = 3.96e-13`, `max rel \|dQ\| = 6.27e-13`) |
+| **`verdict`** | **TIE (`1.011×` `S=1` / `1.007×` `S=64`)** — statistical dead heat within ~1% vs matched strict-IEEE NEON-C on Apple M5 Max; Rust/C with explicit NEON intrinsics remains the pragmatic production choice |
 
 ---
 

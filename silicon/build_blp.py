@@ -724,14 +724,14 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
     asm.cbz(14, "_cs_phi_rem")
 
     asm.label("_cs_phi_4row_loop")
-    asm.eor_v16b(0, 0, 0)
-    asm.eor_v16b(1, 1, 1)
-    asm.eor_v16b(2, 2, 2)
-    asm.eor_v16b(3, 3, 3)
-    asm.eor_v16b(4, 4, 4)
-    asm.eor_v16b(5, 5, 5)
-    asm.eor_v16b(6, 6, 6)
-    asm.eor_v16b(7, 7, 7)
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
+    asm.movi_2d_zero(2)
+    asm.movi_2d_zero(3)
+    asm.movi_2d_zero(4)
+    asm.movi_2d_zero(5)
+    asm.movi_2d_zero(6)
+    asm.movi_2d_zero(7)
 
     asm.mov(0, 11)  # p0
     asm.add(1, 0, 12)  # p1
@@ -806,10 +806,10 @@ def _emit_contract_step_subroutine(asm: Arm64Asm) -> None:
     asm.cbz(14, "_cs_done")
 
     asm.label("_cs_phi_1row_loop")
-    asm.eor_v16b(0, 0, 0)
-    asm.eor_v16b(1, 1, 1)
-    asm.eor_v16b(2, 2, 2)
-    asm.eor_v16b(3, 3, 3)
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
+    asm.movi_2d_zero(2)
+    asm.movi_2d_zero(3)
     asm.mov(0, 11)
     asm.mov(4, 26)
     asm.lsr_imm(5, 23, 3)  # I / 8
@@ -1290,7 +1290,7 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(0, 28, ST_CCOL)
     asm.ldr(1, 28, ST_I)
     asm.lsr_imm(1, 1, 3)
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.label("_zero_ccol")
     asm.stp_q_post(0, 0, 0, 32)
     asm.stp_q_post(0, 0, 0, 32)
@@ -1493,8 +1493,8 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(0, 28, ST_DCUR)
     asm.ldr(1, 28, ST_D1)
     asm.ldr(2, 28, ST_D2)
-    asm.eor_v16b(16, 16, 16)
-    asm.eor_v16b(17, 17, 17)
+    asm.movi_2d_zero(16)
+    asm.movi_2d_zero(17)
     asm.lsr_imm(3, 22, 1)  # J // 2
     asm.cbz(3, "_sq_norm_tail")
     asm.label("_sq_norm_loop")
@@ -1668,8 +1668,8 @@ def build_blp_binary(out_path: pathlib.Path) -> dict:
     asm.label("_gmm_g_loop")
     asm.cmp(25, 20)
     asm.b_cond("hs", "_gmm_quad")
-    asm.eor_v16b(0, 0, 0)
-    asm.eor_v16b(1, 1, 1)
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
     asm.mov(0, 22)
     asm.mov(1, 23)
     asm.lsr_imm(2, 21, 2)  # N // 4
